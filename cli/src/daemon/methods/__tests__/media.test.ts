@@ -195,6 +195,26 @@ Deno.test("message.send turns a missing Blossom server list into a hint", async 
   }
 });
 
+Deno.test("message.send turns refused community media servers into an allow-hosts hint", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(`${dir}/a.txt`, "a");
+    const refused = Object.assign(new Error("refused"), { name: "ConcordMediaRefused" });
+    const { session } = world(dir, { send: () => Promise.reject(refused) });
+    const error = await Promise.resolve(
+      channelHandlers(session)["message.send"]!(
+        { ...ref, text: "", raw: true, files: [`${dir}/a.txt`] },
+        ctx().context,
+      ),
+    ).catch((e) => e);
+    expect(error).toBeInstanceOf(CliError);
+    expect(error.code).toBe("PERMISSION");
+    expect(error.hint).toContain("allow-hosts");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("message.reply refuses files for a thread target instead of retrying without them", async () => {
   const dir = await Deno.makeTempDir();
   try {

@@ -137,10 +137,11 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   mediaFactory?: ConcordMediaStoreFactory;
   /** Explicit media download boundary; omitted means cache-only reads. */
   mediaTransport?: ConcordMediaTransport;
-  /** Which hosts other people's addresses may reach: relays from invites and community metadata, media URLs from
-   *  messages and community icons and banners, and upload servers from community or user server lists. Defaults to
-   *  `defaultNetworkPolicy` (from `/helpers`), which refuses local and private network addresses; wrap it to allow
-   *  your own LAN hosts. The app's own `relays` and `extraRelays` are trusted and never checked. */
+  /** Which hosts other people's addresses may reach: relays from invites, community metadata and invitees' inbox
+   *  lists, media URLs from messages and community icons and banners, and the community's upload servers (uploads fail
+   *  when it refuses them all). Defaults to `defaultNetworkPolicy` (from `/helpers`), which refuses local and private
+   *  network addresses; wrap it to allow your own LAN hosts. The app's own `relays` and `extraRelays` and the user's
+   *  own kind 10063 list are trusted and never checked. */
   networkPolicy?: NetworkPolicy;
   /** Persistence for channel composer drafts (`channel.draft()`), such as `Drafts.createIndexedDBDraftStore()`,
    *  `Drafts.createSQLiteDraftStore()` or `Drafts.createKeyValueDraftStore(localforage)`. Drafts are addressed by account, so one store

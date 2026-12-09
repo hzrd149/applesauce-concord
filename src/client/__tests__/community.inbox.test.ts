@@ -11,6 +11,7 @@ import { foldControl } from "@/helpers/control.ts";
 import { STOCK_RELAYS } from "@/helpers/invite-bundle.ts";
 import { InviteService } from "@/client/invites/invite-service.ts";
 import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
+import { defaultNetworkPolicy, type NetworkPolicy } from "@/helpers/network-policy.ts";
 import { deferred } from "./test-utils.ts";
 
 const secret = generateSecretKey();
@@ -24,7 +25,12 @@ function list(kind = 10050, tags = [["relay", inbox]], created_at = 10, key = se
 }
 
 // Exercise routing through the real service, with unrelated authority and delivery effects injected.
-async function lookup(events: unknown[], fail = false, silent?: FakeTime): Promise<string[]> {
+async function lookup(
+  events: unknown[],
+  fail = false,
+  silent?: FakeTime,
+  networkPolicy?: NetworkPolicy,
+): Promise<string[]> {
   const signer = new PrivateKeySigner();
   const actor = await signer.getPublicKey();
   const { material } = await createLegacyCommunity({ ownerPubkey: actor, name: "Inbox lookup", relays: transport });
@@ -36,6 +42,7 @@ async function lookup(events: unknown[], fail = false, silent?: FakeTime): Promi
   // The relay API is typed, but the inbound wire can contain malformed values.
   const wire: NostrEvent[] = events as NostrEvent[];
   const service = new InviteService({
+    networkPolicy,
     actor,
     signer,
     signers: { addSecretKey: getPublicKey },
@@ -100,6 +107,18 @@ async function lookup(events: unknown[], fail = false, silent?: FakeTime): Promi
 }
 
 describe("recipient inbox lookup", () => {
+  it("drops another person's local-network inbox relays unless the network policy allows them", async () => {
+    const lan = "ws://192.168.1.20:7777";
+    const lists = () => [list(10050, [["relay", lan], ["relay", inbox]])];
+    expect(await lookup(lists())).toEqual([inbox]);
+    // Nothing left after filtering falls back to the stock relays, like no list at all.
+    expect(await lookup([list(10050, [["relay", lan]])])).toEqual([...STOCK_RELAYS]);
+    const allowLan: NetworkPolicy = (url, use) => url.hostname === "192.168.1.20" || defaultNetworkPolicy(url, use);
+    const allowed = await lookup(lists(), false, undefined, allowLan);
+    expect(allowed.some((relay) => relay.includes("192.168.1.20"))).toBe(true);
+    expect(allowed).toContain(inbox);
+  });
+
   it("keeps lists already received when a relay never finishes", async () => {
     using time = new FakeTime();
     expect(await lookup([list(10050, [["relay", inbox]])], false, time)).toEqual([inbox]);

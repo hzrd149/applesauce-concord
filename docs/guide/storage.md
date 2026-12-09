@@ -457,8 +457,9 @@ Without a factory, reads use bounded session-memory ciphertext storage; without 
 fetch transport accepts only explicitly allowlisted HTTP or HTTPS origins (so `.onion` servers work through a
 Tor-capable fetch) and denies redirects and credentials; it is not a DNS-rebinding-safe SSRF filter. The client and the
 fetch transport refuse private and LAN addresses (`.local`, `10.x`, `192.168.x`, loopback) for message attachments and
-community icons and banners alike, reporting `"refused"`, unless a `networkPolicy` allows them; upload servers follow
-the same policy. See [Local network addresses](./client#local-network-addresses). Custom transports own the rest of
+community icons and banners alike, reporting `"refused"`, unless a `networkPolicy` allows them. Community upload servers
+follow the same policy, and uploads fail with `ConcordMediaRefused` when it refuses them all; the user's own kind 10063
+list is trusted. See [Local network addresses](./client#local-network-addresses). Custom transports own the rest of
 their destination policy and bounded, cancelable I/O.
 
 Private partitions are erased with private history on access loss; public-channel media shares community storage.

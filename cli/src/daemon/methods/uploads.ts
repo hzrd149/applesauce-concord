@@ -40,7 +40,7 @@ export function uploadProgress(ctx: Pick<HandlerContext, "progress">): (progress
   };
 }
 
-/** Run a send that may upload files, turning a missing server list into a hint. */
+/** Run a send that may upload files, turning a missing or refused server list into a hint. */
 export async function withUploads<T>(send: () => Promise<T>): Promise<T> {
   try {
     return await send();
@@ -51,6 +51,13 @@ export async function withUploads<T>(send: () => Promise<T>): Promise<T> {
         "No Blossom server to upload the files to",
         "Ask an admin to set the community's media servers, or publish a Blossom server list (kind 10063) for this " +
           "identity, for example from a Nostr client's media settings.",
+      );
+    }
+    if (error instanceof Error && error.name === "ConcordMediaRefused") {
+      throw new CliError(
+        "PERMISSION",
+        "The community's media servers are on a local or private network, which is refused by default",
+        "Allow their host with `concord config set allow-hosts <host>` if you trust it.",
       );
     }
     throw error;

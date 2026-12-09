@@ -26,16 +26,17 @@
 - The SQLite envelope database's `tablePrefix` option is removed: give each account and community its own database file,
   whose tables now have plain names such as `envelopes` and `rumors` (files with the default prefix are renamed in place
   on open, and files with a custom prefix are refused with an error naming it).
-- Relays from invite links, invite bundles and community metadata are refused by `joinByLink`, `joinByBundle` and
-  community relay adoption when they point at the local machine or a private network, whatever the scheme (including
-  `wss://localhost`, `.local`, `.internal`, `.lan` and private IP literals); pass a `networkPolicy` to allow your own
-  LAN hosts.
+- Relays from invite links, invite bundles, community metadata and a Direct Invite recipient's inbox lists are refused
+  by `joinByLink`, `joinByBundle`, community relay adoption and invite delivery when they point at the local machine or
+  a private network, whatever the scheme (including `wss://localhost`, single-label names such as `nas`, `.local`,
+  `.internal`, `.lan` and private IP literals); pass a `networkPolicy` to allow your own LAN hosts.
 - `isSafeInviteRelayURL` is removed, and `decodeFragment`, `parseInviteLink`, `validateInviteBundle` and
   `rebuildByRules` now check only that relays are well-formed `ws://`/`wss://` URLs, so apps that dial relays from them
   directly should pass them through `filterRelays`.
 - `ConcordClient` and `ConcordCommunity` now refuse media URLs (attachments, icons and banners) on local or private
   hosts before calling the app's `mediaTransport`, reporting the new unavailable reason `"refused"`, and drop such
-  servers from upload targets, so LAN media and uploads need a `networkPolicy` that allows those hosts.
+  community upload servers, failing uploads with a `ConcordMediaRefused` error when none is left (the user's own kind
+  10063 list is never filtered), so LAN media and uploads need a `networkPolicy` that allows those hosts.
 
 ### Changed
 

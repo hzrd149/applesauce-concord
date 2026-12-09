@@ -32,6 +32,7 @@ import {
 } from "../../helpers/invite-bundle.ts";
 import { communityChannelPermissions } from "../../helpers/permissions.ts";
 import { DM_RELAYS_KIND, inboxRelaysFrom, inviteDeliveryRelays, RELAY_LIST_KIND } from "../../helpers/relays.ts";
+import { allowsURL, defaultNetworkPolicy, type NetworkPolicy } from "../../helpers/network-policy.ts";
 import { type ChannelKey, type JoinMaterial, PERM } from "../../types.ts";
 import { type ActionAuthority, sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
@@ -74,6 +75,8 @@ interface InviteServiceOptions<S> {
   };
   publisher: Pick<Publisher, "sendUnchanged">;
   relay: Pick<RelayPool, "request">;
+  /** Which of a recipient's own inbox relays may be dialed; defaults to `defaultNetworkPolicy`. */
+  networkPolicy?: NetworkPolicy;
   transport(): string[];
   protocolRelays(): string[];
   userOnAuthRequired: PublishOptions["onAuthRequired"];
@@ -548,6 +551,8 @@ export class InviteService<S = never> {
       logger("invite inbox relay discovery failed; using delivery fallbacks: %s", errorMessage(error));
       return [] as NostrEvent[];
     });
-    return inboxRelaysFrom(received);
+    // Another person's relay list: refused hosts are dropped, and nothing left falls back like no list.
+    const policy = this.#o.networkPolicy ?? defaultNetworkPolicy;
+    return inboxRelaysFrom(received).filter((relay) => allowsURL(policy, relay, "relay"));
   }
 }

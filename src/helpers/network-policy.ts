@@ -61,7 +61,7 @@ function isLocalIPv6(host: string): boolean {
 
 /**
  * The default {@link NetworkPolicy}: refuses loopback and local names (`localhost`, `.local`, `.internal`,
- * `.home.arpa`, `.lan` and their subdomains), private, shared, link-local, benchmarking, multicast and reserved IPv4
+ * `.home.arpa`, `.lan` and their subdomains), single-label names such as `nas`, private, shared, link-local, benchmarking, multicast and reserved IPv4
  * literals, and IPv6 literals outside global unicast (plus Teredo, and 6to4 or NAT64 addresses of a local IPv4), for
  * every scheme and use. Public hosts and `.onion` names pass. It checks the URL's literal host only: a public name that
  * resolves to a private address is not caught, so it is not a DNS-rebinding-safe boundary.
@@ -75,6 +75,8 @@ function isLocalIPv6(host: string): boolean {
 export function defaultNetworkPolicy(url: URL, _use: NetworkUse): boolean {
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
   if (!host || LOCAL_NAMES.some((name) => host === name || host.endsWith(`.${name}`))) return false;
+  // Single-label names (`http://nas/`) resolve only on the local network; IPv6 literals are checked below.
+  if (!host.startsWith("[") && !host.includes(".")) return false;
   return !isLocalIPv4(host) && !isLocalIPv6(host);
 }
 

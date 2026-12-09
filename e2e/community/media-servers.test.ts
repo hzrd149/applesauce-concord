@@ -140,40 +140,45 @@ it("abandons the wait for the user's list when the send is aborted", async () =>
   }
 });
 
-it("drops upload servers on local hosts unless the community's network policy allows them", async () => {
+it("trusts the user's own list but fails uploads when the policy refuses every community server", async () => {
   const local = "http://localhost:24242/";
+  const lanUser = "http://192.168.1.20:3000/";
   for (const allow of [false, true]) {
     const signer = new PrivateKeySigner(generateSecretKey());
     const store = new EventStore();
     store.add(
-      await signer.signEvent({
-        kind: 10063,
-        created_at: 1,
-        content: "",
-        tags: [["server", "http://192.168.1.20:3000"], ["server", "https://mine.test"]],
-      }),
+      await signer.signEvent({ kind: 10063, created_at: 1, content: "", tags: [["server", lanUser]] }),
     );
     const policy: NetworkPolicy | undefined = allow
       ? (url, use) => (use === "upload" && url.hostname === "localhost") || defaultNetworkPolicy(url, use)
       : undefined;
     const { community, uploads, channelId } = await setup(store, signer, policy);
     try {
-      // The user's own LAN server is refused either way; only the public one is a target.
-      expect(await community.resolveUploadTargets()).toEqual({
-        servers: ["https://mine.test/"],
-        source: "user",
-        fallback: [],
-      });
+      // The user's own list is their signed choice: a LAN server there is used as is.
+      expect(await community.resolveUploadTargets()).toEqual({ servers: [lanUser], source: "user", fallback: [] });
+
       await community.admin.setMediaServers([local]);
       await firstValueFrom(community.mediaServers$.pipe(filter((servers) => servers.length > 0)));
-      // A community list whose servers are all refused counts as no community servers.
-      const expected = allow
-        ? { servers: [local], source: "community", fallback: ["https://mine.test/"] }
-        : { servers: ["https://mine.test/"], source: "user", fallback: [] };
-      expect(await community.resolveUploadTargets()).toEqual(expected);
-      expect(await firstValueFrom(community.uploadTargets$)).toEqual(expected);
-      await community.messaging.sendMessage(channelId, "x", undefined, [new Blob(["a"])]);
-      expect(uploads.at(-1)?.targets).toEqual(expected);
+      if (allow) {
+        const expected = { servers: [local], source: "community", fallback: [lanUser] };
+        expect(await community.resolveUploadTargets()).toEqual(expected);
+        await community.messaging.sendMessage(channelId, "x", undefined, [new Blob(["a"])]);
+        expect(uploads.at(-1)?.targets).toEqual(expected);
+      } else {
+        // Every community server refused: the community still chose, so uploads fail instead of falling back.
+        expect(await firstValueFrom(community.uploadTargets$)).toEqual({
+          servers: [],
+          source: "community",
+          fallback: [lanUser],
+        });
+        const count = uploads.length;
+        const refused = { name: "ConcordMediaRefused" };
+        await expect(community.resolveUploadTargets()).rejects.toMatchObject(refused);
+        await expect(community.messaging.sendMessage(channelId, "x", undefined, [new Blob(["a"])])).rejects
+          .toMatchObject(refused);
+        await expect(community.admin.setCommunityImage("icon", new Blob(["png"]))).rejects.toMatchObject(refused);
+        expect(uploads.length).toBe(count);
+      }
     } finally {
       community.dispose();
       store.dispose();

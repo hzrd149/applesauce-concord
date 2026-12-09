@@ -81,10 +81,11 @@ export function cachedUserMediaServers$(eventStore: EventStore, pubkey: string):
 }
 
 /**
- * The live targets for one community. Servers `policy` refuses for `"upload"` are dropped from both lists first, so a
- * community whose servers are all refused counts as setting none. While the community sets servers the user's list is
- * only read from the store (for `fallback`); otherwise it is loaded through the store's loader while observed, unless
- * `loadUser` is false.
+ * The live targets for one community. Community servers `policy` refuses for `"upload"` are dropped; a community whose
+ * servers are all refused still counts as setting servers, so it resolves to `source: "community"` with no `servers`
+ * and uploads fail (see {@link refusedUploadTargets}) instead of falling back. The user's own list is their signed
+ * choice and is never filtered. While the community sets servers the user's list is only read from the store (for
+ * `fallback`); otherwise it is loaded through the store's loader while observed, unless `loadUser` is false.
  */
 export function uploadTargets$(
   community$: Observable<string[]>,
@@ -93,9 +94,7 @@ export function uploadTargets$(
   loadUser = true,
   policy: NetworkPolicy = defaultNetworkPolicy,
 ): Observable<ConcordUploadTargets> {
-  const allowed = (url: string | URL) => allowsURL(policy, url, "upload");
   return community$.pipe(
-    map((community) => community.filter(allowed)),
     switchMap((community) =>
       combineLatest([
         of(community),
@@ -104,9 +103,25 @@ export function uploadTargets$(
           : userMediaServers$(eventStore, pubkey),
       ])
     ),
-    map(([community, user]) => chooseUploadTargets(community, user?.filter(allowed))),
+    map(([community, user]) => {
+      const targets = chooseUploadTargets(community, user);
+      if (targets.source !== "community") return targets;
+      return { ...targets, servers: targets.servers.filter((url) => allowsURL(policy, url, "upload")) };
+    }),
     distinctUntilChanged(sameUploadTargets),
   );
+}
+
+/** Whether `targets` are a community list the network policy refused entirely, so an upload must fail. */
+export function refusedUploadTargets(targets: ConcordUploadTargets): boolean {
+  return targets.source === "community" && targets.servers.length === 0;
+}
+
+/** The error an upload to {@link refusedUploadTargets} fails with, named `ConcordMediaRefused` like refused reads. */
+export function uploadRefusedError(): Error {
+  const error = new Error("The community's media servers are refused by the network policy");
+  error.name = "ConcordMediaRefused";
+  return error;
 }
 
 /** Options for {@link snapshotUploadTargets}. */
@@ -129,9 +144,19 @@ export interface SnapshotUploadTargetsOptions {
  * up to {@link USER_MEDIA_SERVERS_WAIT_MS} for the list, then resolves with whatever is known (possibly
  * `source: "none"`), so a missing list never hangs an upload. After such a miss the list keeps loading in the
  * background for {@link USER_LIST_BACKGROUND_LOAD_MS}, and for {@link USER_LIST_MISS_TTL_MS} later uploads read only
- * the store instead of waiting (or starting and cancelling loader requests) again.
+ * the store instead of waiting (or starting and cancelling loader requests) again. Rejects with
+ * {@link uploadRefusedError} when the network policy refuses every community server.
  */
-export function snapshotUploadTargets(
+export async function snapshotUploadTargets(
+  community$: Observable<string[]>,
+  options: SnapshotUploadTargetsOptions,
+): Promise<ConcordUploadTargets> {
+  const targets = await snapshotTargets(community$, options);
+  if (refusedUploadTargets(targets)) throw uploadRefusedError();
+  return targets;
+}
+
+function snapshotTargets(
   community$: Observable<string[]>,
   options: SnapshotUploadTargetsOptions,
 ): Promise<ConcordUploadTargets> {

@@ -195,8 +195,9 @@ Changing a setting restarts the client with the new value. `invite-base` is the 
 defaults to a placeholder, so set it before sharing links with people. Agents can join with the placeholder links.
 
 `ws://` and `.onion` relays work anywhere. Relays you configure here are always used, even on `localhost` or a LAN.
-Addresses that arrive from other people (relays in invite links and community metadata, media downloads, and upload
-servers from community or user server lists) are refused on local or private hosts unless you allow those hosts:
+Addresses that arrive from other people (relays in invite links and community metadata, invitees' inbox relays, media
+downloads, and the community's upload servers) are refused on local or private hosts unless you allow those hosts; your
+own kind 10063 server list is always used:
 
 ```sh
 concord config set allow-hosts localhost 192.168.1.20   # ports and schemes are ignored
@@ -205,8 +206,8 @@ concord config unset allow-hosts
 
 For example, with a relay at `ws://localhost:10547` and a Blossom server at `http://localhost:24242/`, set
 `allow-hosts localhost`, then `concord community create "Test" -r ws://localhost:10547` and list
-`http://localhost:24242/` in the community's media servers or your kind 10063 list. Downloads refused by this rule fail
-with `PERMISSION` and a hint naming `allow-hosts`.
+`http://localhost:24242/` in the community's media servers or your kind 10063 list. Downloads, and sends with files
+whose community servers are all refused, fail with `PERMISSION` and a hint naming `allow-hosts`.
 
 ## Communities, channels and messages
 

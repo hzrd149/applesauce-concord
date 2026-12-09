@@ -411,8 +411,9 @@ export class ConcordCommunity {
     return this.projections.mediaServers$;
   }
   /** Where uploads for this community go, live: its {@link mediaServers$}, else the user's own kind 10063 server list
-   *  (loaded through the event store while observed), minus servers the network policy refuses; a community whose
-   *  servers are all refused counts as setting none. Its first value already reflects the community's servers or a
+   *  (loaded through the event store while observed). Community servers the network policy refuses are dropped; when
+   *  it refuses them all this stays `source: "community"` with no `servers`, and uploads fail rather than fall back to
+   *  the user's list, which is never filtered. Its first value already reflects the community's servers or a
    *  list the store holds; only with neither does it start at `source: "none"` while the list loads. For an upload,
    *  take a snapshot with {@link resolveUploadTargets}, which waits briefly for that load. */
   get uploadTargets$(): Observable<ConcordUploadTargets> {
@@ -429,7 +430,9 @@ export class ConcordCommunity {
    * The targets one upload should use now — what the library passes its uploader as `options.targets`, for apps that
    * call their uploader directly. Resolves at once when the community sets servers or the user's list is already
    * loaded; otherwise waits briefly for the list, then resolves with what is known, possibly `source: "none"`. After
-   * a miss, later calls stop waiting for a while but still use a list that has arrived since.
+   * a miss, later calls stop waiting for a while but still use a list that has arrived since. Rejects with an error
+   * named `ConcordMediaRefused` when the network policy refuses every community server, which also fails
+   * `sendMessage` with files and `admin.setCommunityImage`.
    *
    * @param options `signal` abandons the wait, rejecting with its reason.
    * @returns The ordered servers with their source and the cached fallback.
@@ -1370,6 +1373,7 @@ export class ConcordCommunity {
       const writeRoute = this.writeRoute = lateWriteRoute.set(writers.writeRoute);
       this.writerBackstop = writers.backstop;
       this.inviteService = new InviteService({
+        networkPolicy: this.networkPolicy,
         legacyRecipients: this.legacyRecipients,
         actor: this.pubkey,
         signer: this.signer,

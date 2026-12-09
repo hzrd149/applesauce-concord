@@ -63,12 +63,14 @@ The constructor does no network or storage I/O. Only `signer` is required.
 
 ### Local network addresses
 
-Some addresses come from other people: relays in invite links, invite bundles and community metadata; media URLs in
-messages and in community icons and banners; and upload servers from the community's or the user's server lists. By
-default the client refuses those on the local machine or a private network (`localhost`, `.local`, `.internal`,
-`.home.arpa`, `.lan`, `127.x`, `10.x`, `172.16.x`, `192.168.x`, private IPv6 and similar), whatever the scheme; `ws://`,
-`http://` and `.onion` hosts are otherwise accepted. Your own `relays` and `extraRelays`, and your own invite links, are
-never checked. To let a community on your LAN work, wrap the default:
+Some addresses come from other people: relays in invite links, invite bundles and community metadata; a Direct Invite
+recipient's inbox relays; media URLs in messages and in community icons and banners; and the community's upload servers.
+By default the client refuses those on the local machine or a private network (`localhost`, single-label names such as
+`nas`, `.local`, `.internal`, `.home.arpa`, `.lan`, `127.x`, `10.x`, `172.16.x`, `192.168.x`, private IPv6 and similar),
+whatever the scheme; `ws://`, `http://` and `.onion` hosts are otherwise accepted. Your own `relays` and `extraRelays`,
+your own invite links and your own kind 10063 server list are never checked. When the policy refuses every community
+upload server, uploads fail with a `ConcordMediaRefused` error rather than falling back to your list. To let a community
+on your LAN work, wrap the default:
 
 ```ts
 import { defaultNetworkPolicy, type NetworkPolicy } from "@applesauce/concord/client";
