@@ -5,19 +5,33 @@ import { CliError } from "../rpc/errors.ts";
 import type { MentionsDto, MessageDto } from "../rpc/types.ts";
 import { normalizeToPubkey } from "applesauce-core/helpers/pointers";
 import { resolve } from "@std/path";
+import { createReplyCommand } from "./reply.ts";
 
 /** A member as `@name`, or their short npub when no name is known. */
 export function who(pubkey: string, name?: string): string {
   return name ? `@${name}` : shortNpub(pubkey);
 }
 
-/** The message text with `nostr:npub…`/`nostr:nprofile…` links shown as `@name`. */
-export function renderContent(m: Pick<MessageDto, "content" | "mentions">): string {
+/** The text without the attachment URLs sent files append to it, one per trailing line. */
+export function withoutAttachmentUrls(content: string, attachments: readonly { url: string }[] | undefined): string {
+  if (!attachments?.length) return content;
+  const urls = new Set(attachments.map((a) => a.url));
+  const lines = content.split("\n");
+  while (lines.length && urls.has(lines.at(-1)!.trim())) lines.pop();
+  return lines.join("\n").trimEnd();
+}
+
+/** The message text with `nostr:npub…`/`nostr:nprofile…` links shown as `@name`, and without the URLs of its
+ *  attachments (listed separately). */
+export function renderContent(m: Pick<MessageDto, "content" | "mentions" | "attachments">): string {
   const names = new Map((m.mentions ?? []).map((mention) => [mention.pubkey, mention.name]));
-  return m.content.replace(/nostr:((?:npub|nprofile)1[02-9ac-hj-np-z]+)/gi, (link, bech32: string) => {
-    const pubkey = normalizeToPubkey(bech32.toLowerCase());
-    return pubkey ? who(pubkey, names.get(pubkey)) : link;
-  });
+  return withoutAttachmentUrls(m.content, m.attachments).replace(
+    /nostr:((?:npub|nprofile)1[02-9ac-hj-np-z]+)/gi,
+    (link, bech32: string) => {
+      const pubkey = normalizeToPubkey(bech32.toLowerCase());
+      return pubkey ? who(pubkey, names.get(pubkey)) : link;
+    },
+  );
 }
 
 /** Print what a sent text mentioned, and warn on stderr about `@` tokens that matched nobody. */
@@ -119,6 +133,7 @@ export const messageCommand = new Command()
       });
     })
   )
+  .command("reply", createReplyCommand())
   .command("send <community:string> <channel:string> [text:string]", "Send a message.")
   .option("--stdin", "Read the message text from stdin.")
   .option("--reply-to <message:string>", "Reply to a message (id or id prefix).")
