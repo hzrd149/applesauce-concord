@@ -57,12 +57,15 @@ function renderList(list: CommunitySummary[]): void {
   );
 }
 
+const nonEmpty = (list: string[]) => list.length ? list : undefined;
+
 function renderInfo(c: CommunityInfo): void {
   renderSummary(c);
   fields([
     ["owner", c.owner && shortNpub(c.owner)],
     ["relays", c.relays],
-    ["media servers", c.mediaServers.length ? c.mediaServers : undefined],
+    ["also using", nonEmpty(c.transportRelays.filter((relay) => !c.relays.includes(relay)))],
+    ["media servers", nonEmpty(c.mediaServers)],
     ["profiles", `${c.profiles.known}/${c.profiles.members} known`],
     ["usable", c.usable],
     ["authoritative", c.authoritative],

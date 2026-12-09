@@ -122,7 +122,8 @@ export function communityHandlers(session: SessionAccess): Handlers {
       const directory = (await session.directory()).get(community);
       const info: CommunityInfo = {
         ...summary,
-        relays: await current(community.relays$, []),
+        relays: await current(community.communityRelays$, []),
+        transportRelays: await current(community.relays$, []),
         owner: community.material.owner,
         usable: await current(community.usable$, false),
         authoritative: await current(community.authoritative$, false),

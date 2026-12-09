@@ -221,7 +221,7 @@ concord community create "Team" --description "…" -r wss://relay.example.com
 concord community join "https://…/invite/naddr1…#…" --wait-live
 concord community list
 concord community overview Team    # description, channels by category with topics, roles
-concord community info Team        # relays, media servers, authority and sync coverage
+concord community info Team        # relays (plus any others it also uses), media servers, authority, sync coverage
 concord community edit Team --description "What this is for"   # or --name, --no-description
 concord channel list Team
 concord channel edit Team general --topic "Say hi"              # or --name, --no-topic

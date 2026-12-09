@@ -40,6 +40,11 @@
 
 ### Changed
 
+- A community's relay URLs are now held and exposed in one normalized form (`wss://relay.example/`, as applesauce's
+  `normalizeRelayUrl` writes them) in `community.material.relays`, `community.relays$`, the Community List, invite
+  bundles and new community metadata, and the client's configured `relays` are normalized the same way, so compare relay
+  URLs with `sameRelaySet` or normalize your own before matching them.
+
 - `Media.createFetchMediaTransport` (and the CLI's `concord media get`) now downloads from allowlisted plain `http://`
   origins as well as `https://`, so communities can use self-chosen HTTP or `.onion` media servers.
 
@@ -78,6 +83,10 @@
   thread reply with the files instead of failing; the daemon's `thread.reply` method takes an optional `files` list.
 - `channel.media.load` takes an `onDownload` callback that fires only when the file is actually fetched, never for a
   cached file or a host the network policy refuses.
+- `community.communityRelays$` emits the community's own relays (what its invites carry), separate from
+  `community.relays$`, which also includes `extraRelays` and the previous relays a relay change keeps using for the rest
+  of the session; `concord community info` now lists the former as `relays` and the extra dialed ones as `also using`
+  (`transportRelays` in `--json`).
 
 - `concord community media-servers show|set|clear` reads and changes the servers a community's uploads go to, and
   `community info` lists them; `concord profile blossom show|set` reads and publishes your own Blossom server list (kind
@@ -188,6 +197,8 @@
 
 - `concord media get` no longer prints a downloading line for an attachment whose host the network policy refuses, and
   the `message send --reply-to` hint for a thread message now quotes community and channel names that need it.
+- `concord community info` (and `community.relays$`) no longer lists a community's relays differently after a restart
+  that lets the client adopt relays its network policy used to refuse than after a fresh join.
 
 - `concord message list` and the other human message views no longer show the file URLs a message with attachments
   carries as its text; `--json` content is unchanged.

@@ -33,7 +33,11 @@ export interface CommunitySummary {
 
 /** `community info`: summary plus relays and sync coverage. */
 export interface CommunityInfo extends CommunitySummary {
+  /** The community's own relays (what its invites carry), normalized. */
   relays: string[];
+  /** Every relay the daemon reads and writes this community on: its own plus configured extras and relays a relay
+   *  change keeps using for the rest of the session. */
+  transportRelays: string[];
   owner?: string;
   usable: boolean;
   authoritative: boolean;
