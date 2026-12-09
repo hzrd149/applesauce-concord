@@ -2,7 +2,7 @@ import { defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
 
 export default defineConfig({
-  title: "applesauce-concord",
+  title: "@applesauce/concord",
   description: "A reactive Concord protocol client and toolkit for building end-to-end-encrypted Nostr communities.",
   cleanUrls: true,
   lastUpdated: true,

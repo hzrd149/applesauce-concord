@@ -2,7 +2,7 @@
 layout: home
 
 hero:
-  name: applesauce-concord
+  name: "@applesauce/concord"
   text: Encrypted communities over Nostr
   tagline: End-to-end encrypted Nostr communities with a reactive client and protocol helpers, built on applesauce.
   actions:
