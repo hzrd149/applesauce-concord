@@ -1,5 +1,6 @@
 import { errorMessage } from "../../logger.ts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import { mergeRelaySets } from "applesauce-core/helpers/relays";
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyWrappedEvent } from "../../helpers/crypto-provider.ts";
 import type { PublishOptions, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
@@ -526,7 +527,7 @@ export class InviteService<S = never> {
 
   async #recipientInboxRelays(member: string, operation?: WriteOperation): Promise<string[]> {
     const received = await lastValueFrom(
-      this.#o.relay.request([...new Set([...this.#o.transport(), ...STOCK_RELAYS])], [
+      this.#o.relay.request(mergeRelaySets(this.#o.transport(), STOCK_RELAYS), [
         { kinds: [DM_RELAYS_KIND], authors: [member], limit: 1 },
         { kinds: [RELAY_LIST_KIND], authors: [member], limit: 1 },
       ]).pipe(

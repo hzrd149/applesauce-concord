@@ -43,7 +43,8 @@
 - A community's relay URLs are now held and exposed in one normalized form (`wss://relay.example/`, as applesauce's
   `normalizeRelayUrl` writes them) in `community.material.relays`, `community.relays$`, the Community List, invite
   bundles and new community metadata, and the client's configured `relays` are normalized the same way, so compare relay
-  URLs with `sameRelaySet` or normalize your own before matching them.
+  URLs with `sameRelaySet` or normalize your own before matching them; invite links still use the stock-set flag and the
+  short relay codes, and their bootstrap relays decode as before.
 
 - `Media.createFetchMediaTransport` (and the CLI's `concord media get`) now downloads from allowlisted plain `http://`
   origins as well as `https://`, so communities can use self-chosen HTTP or `.onion` media servers.

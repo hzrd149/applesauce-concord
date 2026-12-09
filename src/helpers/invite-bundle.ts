@@ -11,6 +11,7 @@ import { decodePointer, getAddressPointerForEvent, naddrEncode } from "applesauc
 import { type AddressPointer, type KnownEvent, type NostrEvent, notifyEventUpdate } from "applesauce-core/helpers";
 import { isRelayURLShape } from "./network-policy.ts";
 import { isHexKey } from "applesauce-core/helpers/string";
+import { normalizeRelayUrl } from "applesauce-core/helpers/relays";
 import { communityId, inviteBundleKey } from "./crypto.ts";
 import type { BlobPointer, HeldKeyEntry, InviteBundle, JoinMaterial } from "../types.ts";
 
@@ -38,8 +39,33 @@ export const RELAY_DICTIONARY: Record<number, string> = {
  *  which is the common case and keeps the link short (CORD-05 §3). */
 export const STOCK_RELAYS: string[] = [1, 2, 3, 4].map((i) => RELAY_DICTIONARY[i]);
 
+/** A relay URL in applesauce's normalized form, or verbatim when it does not parse. */
+function relayKey(url: string): string {
+  try {
+    return normalizeRelayUrl(url);
+  } catch {
+    return url;
+  }
+}
+
+/** Exactly the stock set, in order, under any spelling of each URL. */
 function relaysAreStock(relays: string[]): boolean {
-  return relays.length === STOCK_RELAYS.length && relays.every((r, i) => r === STOCK_RELAYS[i]);
+  return relays.length === STOCK_RELAYS.length && relays.every((r, i) => relayKey(r) === relayKey(STOCK_RELAYS[i]));
+}
+
+/** The dictionary id naming `url` under any spelling, or 0. */
+function dictionaryId(url: string): number {
+  const key = relayKey(url);
+  return Number(Object.keys(RELAY_DICTIONARY).find((k) => relayKey(RELAY_DICTIONARY[Number(k)]) === key) ?? 0);
+}
+
+/** The host part a 0x00 literal carries: the normalized `wss://` URL without its scheme, and without the bare `/`
+ *  path normalization adds, so `wss://relay.example/` and `wss://relay.example` encode the same bytes. */
+function wssLiteral(url: string): string {
+  const normalized = relayKey(url);
+  const parsed = URL.canParse(normalized) ? new URL(normalized) : undefined;
+  const bare = parsed?.pathname === "/" && !parsed.search && !parsed.hash ? normalized.slice(0, -1) : normalized;
+  return bare.slice("wss://".length);
 }
 
 /** Encode the fragment: [version][flags][relays?][token:16], base64url no pad. */
@@ -52,11 +78,11 @@ export function encodeFragment(token: Uint8Array, relays: string[]): string {
     const boot = relays.slice(0, 3); // at most 3 bootstrap relays
     bytes.push(boot.length);
     for (const url of boot) {
-      const dictId = Number(Object.keys(RELAY_DICTIONARY).find((k) => RELAY_DICTIONARY[Number(k)] === url));
+      const dictId = dictionaryId(url);
       if (dictId) {
         bytes.push(dictId);
       } else if (url.startsWith("wss://")) {
-        const host = url.slice("wss://".length);
+        const host = wssLiteral(url);
         const enc = new TextEncoder().encode(host);
         bytes.push(0x00, enc.length, ...enc);
       } else {

@@ -8,6 +8,7 @@ import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import type { NostrEvent } from "applesauce-core/helpers";
+import { mergeRelaySets } from "applesauce-core/helpers/relays";
 
 import { communityId } from "@/helpers/crypto.ts";
 import {
@@ -532,6 +533,26 @@ describe("decodeFragment (INVITE-05/D-12)", () => {
   it("keeps LAN bootstrap relays for the client's network policy to judge", () => {
     const relays = ["ws://192.168.1.20:4869", "wss://relay.example.com"];
     expect(decodeFragment(encodeFragment(TOKEN, relays)).relays).toEqual(relays);
+  });
+
+  it("encodes normalized relay URLs to the same bytes as the forms users type", () => {
+    const normalized = mergeRelaySets(STOCK_RELAYS);
+    expect(normalized).not.toEqual(STOCK_RELAYS);
+    // Stock flag: [version][0x01][token], exactly as for the unnormalized stock list.
+    expect(encodeFragment(TOKEN, normalized)).toBe(encodeFragment(TOKEN, STOCK_RELAYS));
+    expect(base64urlnopad.decode(encodeFragment(TOKEN, normalized))).toEqual(new Uint8Array([4, 0x01, ...TOKEN]));
+    // Dictionary ids 3 and 4 plus a 0x00 literal carrying no trailing slash.
+    const mixed = ["wss://relay.ditto.pub/", "wss://relay.dreamith.to/", "wss://custom.example.org/"];
+    const bytes = base64urlnopad.decode(encodeFragment(TOKEN, mixed));
+    const host = new TextEncoder().encode("custom.example.org");
+    expect(bytes).toEqual(new Uint8Array([4, 0x00, 3, 3, 4, 0x00, host.length, ...host, ...TOKEN]));
+    expect(encodeFragment(TOKEN, mixed)).toBe(
+      encodeFragment(TOKEN, ["wss://relay.ditto.pub", "wss://relay.dreamith.to", "wss://custom.example.org"]),
+    );
+    expect(mergeRelaySets(decodeFragment(encodeFragment(TOKEN, mixed)).relays)).toEqual(mixed);
+    // A path or query survives the literal.
+    const pathed = ["wss://relay.example.com/nostr", "wss://relay.example.com/?x=1"];
+    expect(mergeRelaySets(decodeFragment(encodeFragment(TOKEN, pathed)).relays)).toEqual(pathed);
   });
 
   it("decodes successfully at the encoder's own (current) version", () => {

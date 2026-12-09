@@ -8,6 +8,7 @@ import { EventMemory, EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
+import { normalizeRelayUrl } from "applesauce-core/helpers/relays";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject, delay, EMPTY, filter, firstValueFrom, from, map, merge, Subject, timeout } from "rxjs";
@@ -16,7 +17,8 @@ import { ConcordClient } from "@/client/client.ts";
 import type { ConcordCommunity } from "@/client/community.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import type { ConcordStorage } from "@/client/storage/key-value/storage.ts";
-import { buildInviteBundle } from "@/helpers/invite-bundle.ts";
+import { buildInviteBundle, parseInviteLink, STOCK_RELAYS } from "@/helpers/invite-bundle.ts";
+import { base64urlnopad } from "@scure/base";
 import type { InviteBundle } from "@/types.ts";
 import { defaultNetworkPolicy, type NetworkPolicy } from "@/helpers/network-policy.ts";
 import { sameRelaySet } from "@/helpers/relays.ts";
@@ -131,6 +133,32 @@ describe("community relay sets", () => {
     } finally {
       for (const made of clients) made.dispose();
       for (const store of stores) store.dispose();
+    }
+  });
+
+  it("mint stock-flag invite links for a community on the default relays", async () => {
+    const eventStore = new EventStore();
+    const client = new ConcordClient({
+      signer: new PrivateKeySigner(generateSecretKey()),
+      storage: memoryStorage(),
+      eventStore,
+      pool: sharedServer(),
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+      const community = await client.createNewCommunity("Stock", "", []);
+      expect(await firstValueFrom(community.communityRelays$)).toEqual(STOCK_RELAYS.map(normalizeRelayUrl));
+      await firstValueFrom(community.authoritative$.pipe(filter(Boolean), timeout(5000)));
+      const invite = await client.invites.create(community.communityId, { base: "https://app.example" });
+      // [version 4][stock flag][16-byte token]: the 24-character fragment, not four spelled-out relays.
+      const fragment = invite.url.split("#")[1];
+      expect(fragment).toHaveLength(24);
+      expect([...base64urlnopad.decode(fragment).slice(0, 2)]).toEqual([4, 0x01]);
+      expect(parseInviteLink(invite.url).bootstrapRelays).toEqual(STOCK_RELAYS);
+    } finally {
+      client.dispose();
+      eventStore.dispose();
     }
   });
 });

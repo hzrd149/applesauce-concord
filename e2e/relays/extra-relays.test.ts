@@ -257,7 +257,7 @@ describe("ConcordClient extra-relays targeted per-write assertions (D-05)", () =
     try {
       const parsed = parseInviteLink(invite.url);
       expect(parsed.bootstrapRelays.length).toBeGreaterThan(0);
-      expect(parsed.bootstrapRelays).toEqual(HELD_RELAYS);
+      expect(parsed.bootstrapRelays).toEqual(PROTOCOL_RELAYS);
     } finally {
       teardown(harness);
     }

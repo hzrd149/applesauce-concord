@@ -961,8 +961,8 @@ export class ConcordClient {
     // invite link fragment), so the network policy applies here, not on the
     // app's own configured relays below. Filtering down to nothing falls through
     // to `this.environment.defaultRelays`, exactly like an absent bootstrap set.
-    const safeBootstrapRelays = filterRelays(parsed.bootstrapRelays, this.environment.networkPolicy);
-    const relays = safeBootstrapRelays.length ? mergeRelaySets(safeBootstrapRelays) : this.environment.defaultRelays;
+    const safeBootstrapRelays = mergeRelaySets(filterRelays(parsed.bootstrapRelays, this.environment.networkPolicy));
+    const relays = safeBootstrapRelays.length ? safeBootstrapRelays : this.environment.defaultRelays;
     // D-05 (second leak surface in this file, mirroring plan 04's createInvite protocol/
     // transport split): `relays` above stays the unmerged bootstrap-or-default selection and
     // flows on, UNCHANGED, into `joinFromBundle` below — it becomes the joined community's
@@ -1050,7 +1050,7 @@ export class ConcordClient {
     this.renewListRead();
     this.log("join requested community=%s", bundle.community_id.slice(0, 8));
     if (isInviteBundleExpired(bundle, unixNow())) throw new Error("invite expired");
-    const bundleRelays = filterRelays(bundle.relays, this.environment.networkPolicy);
+    const normalizedBundleRelays = mergeRelaySets(filterRelays(bundle.relays, this.environment.networkPolicy));
 
     const material: JoinMaterial = {
       community_id: bundle.community_id,
@@ -1063,7 +1063,7 @@ export class ConcordClient {
       // The bundle's relays are untrusted, so the network policy applies; fallbacks are trusted app relays or
       // already-filtered bootstrap relays, never gated, and already normalized. Normalize the bundle's like every held
       // community relay set. Copy either branch so communities share no mutable array.
-      relays: bundleRelays.length ? mergeRelaySets(bundleRelays) : [...fallbackRelays],
+      relays: normalizedBundleRelays.length ? normalizedBundleRelays : [...fallbackRelays],
       name: bundle.name,
       // Canonicalize to [] (invite bundles omit held_roots) so this join material
       // is byte-identical to what the engine's `buildChain` settles on — otherwise
