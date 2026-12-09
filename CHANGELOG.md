@@ -71,6 +71,12 @@
 
 ### Added
 
+- `concord community media-servers show|set|clear` reads and changes the servers a community's uploads go to, and
+  `community info` lists them; `concord profile blossom show|set` reads and publishes your own Blossom server list (kind
+  10063); the daemon serves them as `community.mediaServers`, `community.setMediaServers`, `profile.blossomServers` and
+  `profile.setBlossomServers`.
+- `concord message reply` is the same command as `concord reply`, including `--file`.
+
 - `networkPolicy` option on `ConcordClient`, `ConcordCommunity` and `Media.createFetchMediaTransport`, with an exported
   `defaultNetworkPolicy` (and `NetworkPolicy`/`NetworkUse` types) that apps wrap to allow local-network relays, media
   and upload servers, and a `filterRelays(relays, policy)` helper for relays taken from invites.
@@ -171,6 +177,9 @@
   `--json` output; see the Command line guide.
 
 ### Fixed
+
+- `concord message list` and the other human message views no longer show the file URLs a message with attachments
+  carries as its text; `--json` content is unchanged.
 
 - Uploads now see a Blossom server list (kind 10063) the user published from another app without a restart:
   `community.resolveUploadTargets()` and file sends ask relays for the user's newest list each time, use a cached list

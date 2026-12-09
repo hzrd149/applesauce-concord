@@ -16,6 +16,7 @@ async function setup() {
     pubkey,
     store,
     signer,
+    relays: ["wss://fallback.example"],
     publish: (event, relays) => {
       published.push({ event, relays });
       return Promise.resolve(relays ?? ["wss://fallback.example"]);
@@ -65,4 +66,41 @@ Deno.test("profile.set rejects empty or contradictory changes; profile.get reads
   });
   const other = await handlers["profile.get"]!({ member: pubkey }, ctx);
   expect(other).toMatchObject({ pubkey, found: false, profile: {}, outboxes: [] });
+});
+
+Deno.test("profile.setBlossomServers replaces the list, keeps other tags, publishes to outboxes and relays", async () => {
+  using fixture = await setup();
+  const { published, handlers, seed, pubkey } = fixture;
+  await seed(10063, "", [["server", "https://old.example/"], ["alt", "keep"]]);
+  await seed(10002, "", [["r", "wss://relay.damus.io", "write"]]);
+
+  const result = await handlers["profile.setBlossomServers"]!(
+    { servers: ["https://a.example", "http://b.onion", "https://a.example/"] },
+    ctx,
+  );
+  expect(published).toHaveLength(1);
+  expect(published[0].relays).toEqual(["wss://relay.damus.io/", "wss://fallback.example"]);
+  expect(published[0].event.kind).toBe(10063);
+  expect(published[0].event.tags).toContainEqual(["alt", "keep"]);
+  expect(published[0].event.tags.filter((t) => t[0] === "server").map((t) => t[1])).toEqual([
+    "https://a.example/",
+    "http://b.onion/",
+  ]);
+  expect(result).toMatchObject({ found: true, servers: ["https://a.example/", "http://b.onion/"] });
+  expect(await handlers["profile.blossomServers"]!({}, ctx)).toMatchObject({
+    pubkey,
+    servers: ["https://a.example/", "http://b.onion/"],
+  });
+});
+
+Deno.test("profile.setBlossomServers refuses an empty list or a URL that is not http(s)", async () => {
+  using fixture = await setup();
+  const { published, handlers } = fixture;
+  await expect(handlers["profile.setBlossomServers"]!({ servers: [] }, ctx)).rejects.toMatchObject({
+    code: "BAD_REQUEST",
+  });
+  await expect(handlers["profile.setBlossomServers"]!({ servers: ["ftp://x.example"] }, ctx)).rejects
+    .toMatchObject({ code: "BAD_REQUEST" });
+  expect(published).toHaveLength(0);
+  expect(await handlers["profile.blossomServers"]!({}, ctx)).toMatchObject({ found: false, servers: [] });
 });

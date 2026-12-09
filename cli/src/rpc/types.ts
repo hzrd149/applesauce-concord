@@ -38,6 +38,8 @@ export interface CommunityInfo extends CommunitySummary {
   usable: boolean;
   authoritative: boolean;
   dissolved: boolean;
+  /** The community's media servers for uploads; empty when it sets none. */
+  mediaServers: string[];
   /** How many members' public profiles the daemon has indexed locally for mentions. */
   profiles: { known: number; members: number };
   /** Per plane-author coverage outcomes, summarized. */
@@ -252,6 +254,29 @@ export interface ProfileDto {
   outboxes: string[];
   /** Relays that accepted the published profile (`profile.set` only). */
   publishedTo?: string[];
+}
+
+/** A user's Blossom server list (kind 10063), where their uploads go when a community sets no media servers. */
+export interface BlossomServersDto {
+  pubkey: string;
+  npub: string;
+  /** Whether a server list event was found. */
+  found: boolean;
+  createdAt?: number;
+  /** Server URLs, preferred first. */
+  servers: string[];
+  /** The user's NIP-65 outbox relays, when known. */
+  outboxes: string[];
+  /** Relays that accepted the published list (`profile.setBlossomServers` only). */
+  publishedTo?: string[];
+}
+
+/** The media servers a community sends its uploads to. */
+export interface MediaServersDto {
+  community: string;
+  /** Normalized server URLs, preferred first; empty when the community sets none and uploads use each member's own
+   *  Blossom server list. */
+  servers: string[];
 }
 
 /** A member's community nickname. */

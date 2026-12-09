@@ -1,7 +1,14 @@
 import { Command } from "@cliffy/command";
 import { withDaemon } from "../context.ts";
 import { fields, output, short, shortNpub, table } from "../output.ts";
-import type { ChannelDto, CommunityInfo, CommunityOverview, CommunitySummary, RoleDto } from "../rpc/types.ts";
+import type {
+  ChannelDto,
+  CommunityInfo,
+  CommunityOverview,
+  CommunitySummary,
+  MediaServersDto,
+  RoleDto,
+} from "../rpc/types.ts";
 
 /** Print a community's live roles, as `community roles` and `role list` show them. */
 export function renderRoles(roles: RoleDto[]): void {
@@ -55,6 +62,7 @@ function renderInfo(c: CommunityInfo): void {
   fields([
     ["owner", c.owner && shortNpub(c.owner)],
     ["relays", c.relays],
+    ["media servers", c.mediaServers.length ? c.mediaServers : undefined],
     ["profiles", `${c.profiles.known}/${c.profiles.members} known`],
     ["usable", c.usable],
     ["authoritative", c.authoritative],
@@ -80,6 +88,43 @@ function renderInfo(c: CommunityInfo): void {
     console.log("\ncontrol evidence: settled");
   }
 }
+
+function renderMediaServers(dto: MediaServersDto): void {
+  if (dto.servers.length) dto.servers.forEach((server) => console.log(server));
+  else console.log("(none: uploads go to each member's own Blossom server list)");
+}
+
+/** `concord community media-servers …`: where the community's uploads go. */
+const mediaServersCommand = new Command()
+  .description("Show or change the Blossom servers the community's uploads go to.")
+  .action(function () {
+    this.showHelp();
+  })
+  .command("show <community:string>", "List the community's media servers, preferred first.")
+  .action((options, community) =>
+    withDaemon(
+      options,
+      async (rpc) => output(options, await rpc.call("community.mediaServers", { community }), renderMediaServers),
+    )
+  )
+  .command(
+    "set <community:string> <servers...:string>",
+    "Replace the community's media servers, preferred first (at most 8; needs MANAGE_METADATA).",
+  )
+  .action((options, community, ...servers) =>
+    withDaemon(options, async (rpc) => {
+      output(options, await rpc.call("community.setMediaServers", { community, servers }), renderMediaServers);
+    })
+  )
+  .command(
+    "clear <community:string>",
+    "Remove the community's media servers, so members upload to their own lists (needs MANAGE_METADATA).",
+  )
+  .action((options, community) =>
+    withDaemon(options, async (rpc) => {
+      output(options, await rpc.call("community.setMediaServers", { community, servers: [] }), renderMediaServers);
+    })
+  );
 
 /** `concord community …`. Communities are referenced by id, id prefix or name. */
 export const communityCommand = new Command()
@@ -163,6 +208,7 @@ export const communityCommand = new Command()
       output(options, edited, renderSummary);
     })
   )
+  .command("media-servers", mediaServersCommand)
   .command("members <community:string>", "List members, the names to @mention them by, roles and bans.")
   .action((options, community) =>
     withDaemon(options, async (rpc) => {

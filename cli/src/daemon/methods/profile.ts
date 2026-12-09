@@ -1,12 +1,15 @@
-import { ActionRunner } from "applesauce-actions";
+import { parseMediaServerUrl } from "@applesauce/concord/helpers";
+import { type Action, ActionRunner } from "applesauce-actions";
 import { CreateProfile, UpdateProfile } from "applesauce-actions/actions";
 import { castUser } from "applesauce-common/casts/user";
+import { BlossomServerListFactory } from "applesauce-common/factories";
+import { BLOSSOM_SERVER_LIST_KIND, getBlossomServersFromList } from "applesauce-common/helpers/blossom";
 import type { EventStore } from "applesauce-core";
 import { kinds, type NostrEvent } from "applesauce-core/helpers/event";
 import { getProfileContent, type ProfileContent } from "applesauce-core/helpers/profile";
 import { from, lastValueFrom, timeout } from "rxjs";
 import { CliError } from "../../rpc/errors.ts";
-import { PROFILE_FIELDS, type ProfileDto, type ProfileField } from "../../rpc/types.ts";
+import { type BlossomServersDto, PROFILE_FIELDS, type ProfileDto, type ProfileField } from "../../rpc/types.ts";
 import { toNpub } from "../../signer.ts";
 import type { Handlers } from "../main.ts";
 import { resolveMember } from "../resolve.ts";
@@ -48,6 +51,50 @@ export async function loadMemberProfile(store: EventStore, pubkey: string, wait 
     settle(store.eventLoader?.({ kind: kinds.Metadata, pubkey }), wait),
     loadProfile(store, pubkey, wait),
   ]);
+}
+
+/** Load `pubkey`'s newest Blossom server list (kind 10063) from their outboxes and the fallback relays. */
+async function loadBlossomServers(
+  store: EventStore,
+  pubkey: string,
+  wait = LOAD_WAIT,
+): Promise<{ event?: NostrEvent; outboxes: string[] }> {
+  const outboxes = await castUser(pubkey, store).outboxes$.$first(wait, undefined) ?? [];
+  await settle(store.eventLoader?.({ kind: BLOSSOM_SERVER_LIST_KIND, pubkey, relays: outboxes }), wait);
+  return { event: store.getReplaceable(BLOSSOM_SERVER_LIST_KIND, pubkey), outboxes };
+}
+
+function blossomServersDto(pubkey: string, event: NostrEvent | undefined, outboxes: string[]): BlossomServersDto {
+  return {
+    pubkey,
+    npub: toNpub(pubkey) ?? pubkey,
+    found: event !== undefined,
+    createdAt: event?.created_at,
+    servers: event ? getBlossomServersFromList(event).map((url) => url.href) : [],
+    outboxes,
+  };
+}
+
+/** Normalize the servers to publish: http(s) URLs without credentials, duplicates dropped. */
+export function blossomServerList(servers: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const entry of servers) {
+    const url = parseMediaServerUrl(entry);
+    if (!url) throw new CliError("BAD_REQUEST", `Not an http(s) server URL: ${entry}`);
+    if (!out.includes(url)) out.push(url);
+  }
+  if (!out.length) throw new CliError("BAD_REQUEST", "Pass at least one server URL");
+  return out;
+}
+
+/** Replace the user's Blossom server list, keeping the stored list's other tags, and publish it to their outboxes. */
+function SetBlossomServers(servers: string[]): Action {
+  return async ({ events, self, user, signer, publish }) => {
+    const existing = events.getReplaceable(BLOSSOM_SERVER_LIST_KIND, self);
+    const factory = existing ? BlossomServerListFactory.modify(existing) : BlossomServerListFactory.create();
+    const signed = await factory.servers(servers).sign(signer);
+    await publish(signed, await user.outboxes$.$first(1000, undefined));
+  };
 }
 
 function profileDto(pubkey: string, event: NostrEvent | undefined, outboxes: string[]): ProfileDto {
@@ -117,6 +164,31 @@ export function profileHandlers(session: SessionAccess, wait = LOAD_WAIT): Handl
         throw new CliError("INTERNAL", `Profile update failed: ${(error as Error).message}`);
       }
       return { ...profileDto(pubkey, store.getReplaceable(kinds.Metadata, pubkey), outboxes), publishedTo };
+    },
+    "profile.blossomServers": async ({ member }) => {
+      const { store, pubkey: self } = await session.profiles();
+      const pubkey = member ? resolveMember(member) : self;
+      const { event, outboxes } = await loadBlossomServers(store, pubkey, wait);
+      return blossomServersDto(pubkey, event, outboxes);
+    },
+    "profile.setBlossomServers": async ({ servers }) => {
+      const list = blossomServerList(servers);
+      const { store, signer, pubkey, publish, relays: configured } = await session.profiles();
+      // Load the newest list first, so its other tags are kept.
+      const { outboxes } = await loadBlossomServers(store, pubkey, wait);
+      const publishedTo: string[] = [];
+      // To the outboxes and the configured relays, where this daemon's own uploads look for the list.
+      const runner = new ActionRunner(store, signer, async (event: NostrEvent, relays?: string[]) => {
+        publishedTo.push(...await publish(event, [...new Set([...(relays ?? []), ...configured])]));
+      });
+      try {
+        await runner.run(SetBlossomServers, list);
+      } catch (error) {
+        if (error instanceof CliError) throw error;
+        throw new CliError("INTERNAL", `Blossom server list update failed: ${(error as Error).message}`);
+      }
+      const event = store.getReplaceable(BLOSSOM_SERVER_LIST_KIND, pubkey);
+      return { ...blossomServersDto(pubkey, event, outboxes), publishedTo };
     },
   };
 }

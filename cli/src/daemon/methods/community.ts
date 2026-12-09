@@ -127,6 +127,7 @@ export function communityHandlers(session: SessionAccess): Handlers {
         usable: await current(community.usable$, false),
         authoritative: await current(community.authoritative$, false),
         dissolved: await current(community.dissolved$, false),
+        mediaServers: await current(community.mediaServers$, []),
         profiles: { known: directory.profiles, members: directory.members.length },
         coverage: [...community.syncCoverage$.value.values()].map((c) => ({
           author: c.author,

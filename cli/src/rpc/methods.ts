@@ -1,5 +1,6 @@
 import type { CliConfig } from "../config.ts";
 import type {
+  BlossomServersDto,
   CategoryDto,
   ChannelDto,
   ChannelSyncDto,
@@ -11,6 +12,7 @@ import type {
   DirectInviteDto,
   InviteDto,
   MediaFileDto,
+  MediaServersDto,
   MemberDto,
   MentionsDto,
   MessageDto,
@@ -71,6 +73,9 @@ export interface Methods {
   /** Change the name or description; a `null` description clears it. */
   "community.edit": { params: CommunityRef & { name?: string; description?: string | null }; result: CommunitySummary };
   "community.wait": { params: CommunityRef & { phase?: string; timeout?: number }; result: CommunitySummary };
+  "community.mediaServers": { params: CommunityRef; result: MediaServersDto };
+  /** Replace the community's media servers (needs MANAGE_METADATA); an empty list clears them. */
+  "community.setMediaServers": { params: CommunityRef & { servers: string[] }; result: MediaServersDto };
 
   "channel.list": { params: CommunityRef; result: ChannelDto[] };
   "channel.create": {
@@ -217,6 +222,11 @@ export interface Methods {
     params: { fields?: Partial<Record<ProfileField, string>>; unset?: ProfileField[]; create?: boolean };
     result: ProfileDto;
   };
+
+  /** A user's Blossom server list (kind 10063), yours by default. */
+  "profile.blossomServers": { params: { member?: string }; result: BlossomServersDto };
+  /** Replace your Blossom server list and publish it to your outboxes and configured relays. */
+  "profile.setBlossomServers": { params: { servers: string[] }; result: BlossomServersDto };
 
   "nickname.get": { params: CommunityRef & { member?: string }; result: NicknameDto };
   /** An empty `name` clears the nickname. */

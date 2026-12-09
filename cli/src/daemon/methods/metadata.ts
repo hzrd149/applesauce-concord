@@ -1,4 +1,5 @@
 import type { ConcordCommunity } from "@applesauce/concord/client";
+import { sameMediaServers, validateMediaServers } from "@applesauce/concord/helpers";
 import { filter, firstValueFrom, map, timeout } from "rxjs";
 import { CliError } from "../../rpc/errors.ts";
 import { channelDto, communitySummary, roleDto } from "../dto.ts";
@@ -46,6 +47,26 @@ export function metadataHandlers(session: SessionAccess): Handlers {
         (name === undefined || m?.name === name) &&
         (description === undefined || (m?.description ?? null) === description));
       return await communitySummary(community);
+    },
+    "community.mediaServers": async ({ community: ref }) => {
+      const community = resolveCommunity(await session.client(), ref);
+      return { community: community.communityId, servers: await current(community.mediaServers$, []) };
+    },
+    "community.setMediaServers": async ({ community: ref, servers }, ctx) => {
+      const community = resolveCommunity(await session.client(), ref);
+      let wanted: string[];
+      try {
+        wanted = validateMediaServers(servers);
+      } catch (error) {
+        throw new CliError("BAD_REQUEST", (error as Error).message);
+      }
+      await whenAuthoritative(community, ctx);
+      await community.admin.setMediaServers(wanted.length ? wanted : null, { signal: ctx.signal });
+      const shown = await firstValueFrom(
+        community.mediaServers$.pipe(filter((list) => sameMediaServers(list, wanted)), timeout({ first: 10_000 })),
+      ).then(() => true, () => false);
+      if (!shown) throw new CliError("TIMEOUT", "The edit was published but has not shown up yet");
+      return { community: community.communityId, servers: wanted };
     },
   };
 }

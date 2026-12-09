@@ -1,7 +1,7 @@
 import { Command, EnumType } from "@cliffy/command";
 import { withDaemon } from "../context.ts";
 import { fields, output, time } from "../output.ts";
-import { PROFILE_FIELDS, type ProfileDto, type ProfileField } from "../rpc/types.ts";
+import { type BlossomServersDto, PROFILE_FIELDS, type ProfileDto, type ProfileField } from "../rpc/types.ts";
 
 function renderProfile(dto: ProfileDto): void {
   if (!dto.found) console.log(`No profile found for ${dto.npub}`);
@@ -19,12 +19,47 @@ function renderProfile(dto: ProfileDto): void {
   ]);
 }
 
+function renderBlossomServers(dto: BlossomServersDto): void {
+  if (!dto.found) console.log(`No Blossom server list found for ${dto.npub}`);
+  fields([
+    ["npub", dto.npub],
+    ["servers", dto.servers.length ? dto.servers : undefined],
+    ["updated", dto.createdAt === undefined ? undefined : time(dto.createdAt)],
+    ["outboxes", dto.outboxes.length ? dto.outboxes : undefined],
+    ["published to", dto.publishedTo],
+  ]);
+}
+
+/** `concord profile blossom …`: the user's Blossom server list (kind 10063). */
+const blossomCommand = new Command()
+  .description("Show or set your Blossom server list (kind 10063), where your files go when a community sets none.")
+  .action(function () {
+    this.showHelp();
+  })
+  .command("show [member:string]", "Show a Blossom server list (yours by default; member is an npub or hex pubkey).")
+  .action((options, member) =>
+    withDaemon(
+      options,
+      async (rpc) => output(options, await rpc.call("profile.blossomServers", { member }), renderBlossomServers),
+    )
+  )
+  .command(
+    "set <servers...:string>",
+    "Replace your server list, preferred first. Publishes to your outbox relays and the configured relays.",
+  )
+  .action((options, ...servers) =>
+    withDaemon(options, async (rpc) => {
+      output(options, await rpc.call("profile.setBlossomServers", { servers }), renderBlossomServers);
+    })
+  );
+
 /** `concord profile …`: the signed-in user's public Nostr profile (kind 0). */
 export const profileCommand = new Command()
   .description("Show or edit your public Nostr profile.")
   .action(function () {
     this.showHelp();
   })
+  .command("blossom", blossomCommand)
   .command("show [member:string]", "Show a profile (yours by default; member is an npub or hex pubkey).")
   .action((options, member) =>
     withDaemon(options, async (rpc) => output(options, await rpc.call("profile.get", { member }), renderProfile))

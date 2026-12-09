@@ -221,7 +221,7 @@ concord community create "Team" --description "…" -r wss://relay.example.com
 concord community join "https://…/invite/naddr1…#…" --wait-live
 concord community list
 concord community overview Team    # description, channels by category with topics, roles
-concord community info Team        # relays, authority and sync coverage
+concord community info Team        # relays, media servers, authority and sync coverage
 concord community edit Team --description "What this is for"   # or --name, --no-description
 concord channel list Team
 concord channel edit Team general --topic "Say hi"              # or --name, --no-topic
@@ -274,18 +274,33 @@ mentions and authors by name, and `--json` messages carry `authorName`, `mention
 Attach files with `--file` (repeatable); the text may then be left out. The daemon encrypts each file with a fresh key
 and uploads only the ciphertext to the community's media servers when it sets any, otherwise to the Blossom server list
 (kind 10063) your identity publishes. There are no built-in defaults: with neither list, sending files fails with a
-hint, and if every community server refuses, the send fails rather than using your own servers. A file may be just under
-32 MiB, the most other clients download by default.
+hint, and if every community server refuses, the send fails with a `TIMEOUT` error naming the servers tried rather than
+using your own servers. A file may be just under 32 MiB, the most other clients download by default.
 
 ```sh
 concord message send Team general "screenshot of the bug" --file ./bug.png
 concord message send Team general --file report.pdf --file data.csv
-concord reply Team 049d8fdf --file fix.patch      # chat replies only: thread replies carry no files
+concord reply Team 049d8fdf --file fix.patch      # or `message reply`; chat replies only: thread replies carry no files
 ```
 
-Messages with files show `[2 files: image/png, application/pdf]` in `message list`, and `message show` lists them with
-their index. In `--json` output each message carries `attachments` (index, URL, type, size, `encrypted`), never the
-decryption keys. `media get` downloads one, checks its hash, decrypts it and saves it, printing the path:
+Set where files go with these commands; each upload picks up a list changed elsewhere without a daemon restart.
+
+```sh
+concord community media-servers show Team
+concord community media-servers set Team https://blossom.example https://cdn.example   # needs MANAGE_METADATA
+concord community media-servers clear Team       # members upload to their own lists again
+concord profile blossom show                     # or: concord profile blossom show npub1…
+concord profile blossom set https://blossom.example   # publishes to your outboxes and configured relays
+```
+
+Messages with files show `[2 files: image/png, application/pdf]` in `message list`, without the file URLs the message
+text carries, and `message show` lists them with their index. In `--json` output each message keeps its full `content`
+and carries `attachments`, never the decryption keys:
+
+- `index`, `url`, `type` (of the decrypted file), `dim`, `alt` and `encrypted`;
+- `sha256`, the hash of the decrypted file;
+- `size`, the size in bytes of the encrypted blob on the server. `media get` downloads one, checks its hash, decrypts it
+  and saves it, printing the path:
 
 ```sh
 concord media get Team general 049d8fdf             # the first attachment, saved under <data dir>/media/<pubkey>/<community id>/

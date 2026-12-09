@@ -70,6 +70,8 @@ export interface ProfileAccess {
   /** The event store the client also uses; its loader fetches profiles and relay lists on demand. */
   readonly store: EventStore;
   readonly signer: Signer;
+  /** The configured relays (or the stock ones when none are configured), which `publish` falls back to. */
+  readonly relays: readonly string[];
   /** Publish to `relays` (or the fallback relays) plus extra relays; resolves the relays that accepted it. */
   publish(event: NostrEvent, relays?: string[]): Promise<string[]>;
 }
@@ -250,6 +252,7 @@ export class Session implements DaemonSession, SessionAccess {
       pubkey,
       store: eventStore,
       signer,
+      relays: fallbackRelays,
       async publish(event, relays) {
         const targets = [...new Set([...(relays?.length ? relays : fallbackRelays), ...extraRelays])];
         const responses = await pool.publish(targets, event);
