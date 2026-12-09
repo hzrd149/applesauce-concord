@@ -90,7 +90,12 @@ export {
 export type { ChannelAdmission } from "./channels/channel-admissions.ts";
 /** The moderator-delete predicate a private channel's `authority` may carry as `canModerate`. */
 export type { ModerationAuthority } from "./channels/timeline.ts";
-export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
+export {
+  ConcordChannel,
+  type ConcordChannelMessage,
+  type ConcordChannelSendOptions,
+  type ConcordThreadReplyOptions,
+} from "./channels/channel.ts";
 export type { ConcordFoundMessage, ConcordReplyResult } from "./channels/reply.ts";
 export type { ConcordChannelSyncPolicy, ConcordChannelSyncStatus } from "./channels/sync-policy.ts";
 export type { ChannelWindow, ChannelWindowOptions } from "./channels/envelope-timeline.ts";

@@ -95,8 +95,8 @@ export async function replyToCommunityMessage(
     const sent = await channel.sendMessage({ ...draft, replyTo: { id: rumor.id, author: rumor.pubkey } });
     return { id: sent, channel: channel.id };
   }
-  if (draft.roles?.length || draft.files?.length || draft.subject !== undefined) {
-    throw new TypeError("Thread replies support text and custom emoji only, not roles, files or subject");
+  if (draft.roles?.length || draft.subject !== undefined) {
+    throw new TypeError("Thread replies support text, files and custom emoji only, not roles or subject");
   }
   let thread = rumor.id;
   if (rumor.kind === 1111) {
@@ -116,6 +116,10 @@ export async function replyToCommunityMessage(
   const current = (await readable(host, operation)).some((view) => view.channel_id === channel.id);
   if (!current || host.getChannel(channel.id) !== channel) throw new Error("Message channel is no longer readable");
   operation.check();
-  const sent = await channel.replyToThread(rumor, draft.text, draft.emojis, { signal: draft.signal });
+  const sent = await channel.replyToThread(rumor, draft.text, draft.emojis, {
+    files: draft.files,
+    onUploadProgress: draft.onUploadProgress,
+    signal: draft.signal,
+  });
   return { id: sent, channel: channel.id, thread };
 }

@@ -586,13 +586,12 @@ describe("community-owned channel objects", () => {
       ]));
       for (
         const extra of [
-          { files: [new File(["x"], "x")] },
           { subject: "title" },
           { replyTo: { id: root.id, author: root.pubkey } },
         ]
       ) {
         await draft.set({ text: "keep :wave:", emojis: EMOJIS, ...extra });
-        await expect(draft.send()).rejects.toThrow("text and custom emoji only");
+        await expect(draft.send()).rejects.toThrow("text, files and custom emoji only");
         expect((await draft.load())?.text).toBe("keep :wave:");
         await draft.clear();
       }
@@ -754,7 +753,7 @@ describe("community-owned channel objects", () => {
     }
   });
 
-  it("sends a channel draft through sendMessage and refuses attachments on thread reply drafts", async () => {
+  it("sends a channel draft through sendMessage and attachments on thread reply drafts through replyToThread", async () => {
     const f = await setup(createMemoryDraftStore());
     try {
       const channel = f.community.getChannel(A)!;
@@ -775,9 +774,17 @@ describe("community-owned channel objects", () => {
       }]);
       expect(await channel.draft().load()).toBeUndefined();
 
+      const root = { id: "root", kind: 9, pubkey: "p", created_at: 1, content: "", tags: [] };
+      channel.findRumor = (id) => Promise.resolve(id === "root" ? root : undefined);
+      const replies: unknown[] = [];
+      channel.replyToThread = async (parent, text, emojis, options) => {
+        replies.push({ parent, text, emojis, files: options?.files });
+        return "";
+      };
       await channel.draft("root").set({ text: "reply", files: [file] });
-      await expect(channel.draft("root").send()).rejects.toThrow("text and custom emoji only");
-      expect((await channel.draft("root").load())?.text).toBe("reply");
+      await channel.draft("root").send();
+      expect(replies).toEqual([{ parent: root, text: "reply", emojis: undefined, files: [file] }]);
+      expect(await channel.draft("root").load()).toBeUndefined();
 
       await channel.draft("root").set({ text: "@Mods reply", roles: ["mods"] });
       await expect(channel.draft("root").send()).rejects.toThrow("do not support role mentions");

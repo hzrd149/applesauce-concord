@@ -31,7 +31,7 @@ import type { PinDisplayOptions } from "../pins/observe.ts";
 import type { CommunityPins } from "../pins/pins.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
 import type { ChannelView } from "./channel-view.ts";
-import type { CommunityMessaging, ConcordSendMessageOptions } from "./messaging.ts";
+import type { CommunityMessaging, ConcordSendMessageOptions, ConcordThreadReplyOptions } from "./messaging.ts";
 import { ConcordChannelDraft } from "./drafts.ts";
 import type { ConcordDraftAddress, ConcordDraftStore, ConcordMessageDraft } from "../storage/drafts/types.ts";
 import type { ConcordChannelMedia } from "../media/services.ts";
@@ -41,6 +41,7 @@ import { type ConcordWriteOptions, WriteOperation } from "../runtime/write-opera
 import type { ConcordChannelWriteAction, ConcordChannelWriteReadiness } from "./write-readiness.ts";
 
 export type { ConcordChannelMessage } from "./messages.ts";
+export type { ConcordThreadReplyOptions } from "./messaging.ts";
 
 /** Named arguments for a channel-scoped message send. */
 export interface ConcordChannelSendOptions extends ConcordSendMessageOptions {
@@ -333,17 +334,20 @@ export class ConcordChannel {
   private async sendThreadReply(
     threadId: string,
     draft: Readonly<ConcordMessageDraft>,
-    options?: ConcordWriteOptions,
+    options?: ConcordSendMessageOptions,
   ): Promise<void> {
     if (draft.roles?.length) throw new Error("Thread reply drafts do not support role mentions");
-    if (draft.files?.length || draft.replyTo || draft.subject !== undefined) {
-      throw new Error("Thread reply drafts support text and custom emoji only");
+    if (draft.replyTo || draft.subject !== undefined) {
+      throw new Error("Thread reply drafts support text, files and custom emoji only");
     }
     const operation = new WriteOperation(options?.signal);
     operation.check();
     const parent = await operation.wait(this.findRumor(threadId));
     if (!parent) throw new Error("Thread root is not retained locally");
-    await this.replyToThread(parent, draft.text, draft.emojis && [...draft.emojis], options);
+    await this.replyToThread(parent, draft.text, draft.emojis && [...draft.emojis], {
+      ...options,
+      files: draft.files && [...draft.files],
+    });
   }
 
   /** Bind, seal and publish a custom rumor to this channel. */
@@ -352,12 +356,13 @@ export class ConcordChannel {
     return this.context.messaging.sendEvent(this.id, source, options);
   }
 
-  /** Publish a threaded reply with optional custom emoji definitions; resolves to the reply's rumor ID. */
+  /** Publish a threaded reply with optional custom emoji definitions and file attachments (`options.files`, encrypted
+   *  and uploaded as for {@link sendMessage}); resolves to the reply's rumor ID. */
   async replyToThread(
     parent: Rumor | string,
     text: string,
     emojis?: Emoji[],
-    options?: ConcordWriteOptions,
+    options?: ConcordThreadReplyOptions,
   ): Promise<string> {
     return this.context.messaging.replyToThread(
       this.id,

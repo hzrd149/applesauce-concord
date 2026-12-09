@@ -2,6 +2,7 @@
 // reactions, edits and deletion requests. Compose and revalidate against one coherent channel route.
 
 import { ChatMessageFactory, CommentFactory, ReactionFactory } from "applesauce-common/factories";
+import { addMediaAttachments } from "applesauce-common/operations/media-attachment";
 import { DeleteFactory, type Emoji } from "applesauce-core/factories";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import { ensureKTag } from "applesauce-core/helpers/factory";
@@ -49,6 +50,14 @@ export interface ConcordSendMessageOptions extends ConcordWriteOptions {
    *  rejects (`RangeError` over the cap, `TypeError` for an unknown or unnamed Role) before anything is uploaded or
    *  signed. Whether holders are notified is the readers' call (CORD-04 §8). */
   roles?: readonly string[];
+}
+
+/** Options for {@link CommunityMessaging.replyToThread}. */
+export interface ConcordThreadReplyOptions extends ConcordWriteOptions {
+  /** Files to encrypt, upload and attach, as on a chat message. */
+  files?: Blob[];
+  /** Reports attachment progress across the whole reply, as {@link ConcordSendMessageOptions.onUploadProgress}. */
+  onUploadProgress?: (progress: ConcordUploadProgress) => void;
 }
 
 /** A message carries at most this many Role mention tags (CORD-03 §3). */
@@ -248,44 +257,17 @@ export class CommunityMessaging {
 
     const initial = this.coordinate(channelId);
     await operation.wait(this.preflight(channelId, 9));
-    let content = text;
-    let attachments: MediaAttachment[] | undefined;
-    if (files?.length) {
-      const uploader = this.host.uploader;
-      if (!uploader) throw new Error("no uploader configured: cannot send file attachments");
-      const targets = await operation.wait(
-        this.host.uploadTargets?.(operation.signal) ??
-          chooseUploadTargets(getCommunityMediaServers(this.host.authority.current.state.metadata), []),
-      );
-      attachments = [];
-      for (let i = 0; i < files.length; i++) {
-        let phase: ConcordUploadProgress["phase"] | undefined;
-        // Each phase is reported once per file, even when the uploader repeats the one the library announced.
-        const emit = (next: ConcordUploadProgress["phase"]) => {
-          if (next === phase) return;
-          phase = next;
-          options.onUploadProgress?.({ total: files.length, done: i, phase });
-        };
-        emit("encrypting");
-        operation.check();
-        const attachment = await operation.wait(
-          uploader.upload(files[i], initial.material.community_id, { targets, onProgress: emit }),
-        );
-        if (!attachment.url) throw new Error("uploader did not return a url");
-        attachments.push(attachment);
-        options.onUploadProgress?.({ total: files.length, done: i + 1, phase: phase ?? "uploading" });
-        content = content ? `${content}\n${attachment.url}` : attachment.url;
-      }
-    }
+    const { content, attachments, encryption } = await this.uploadAttachments(
+      files,
+      text,
+      initial,
+      options,
+      operation,
+    );
 
     let factory = ChatMessageFactory.create(content, { emojis });
     if (replyTo) factory = factory.replyTo({ id: replyTo.id, author: replyTo.author });
-    if (attachments?.length) factory = factory.attachments(attachments);
-    const encryption: MediaEncryption[] = (attachments ?? [])
-      .filter(
-        (a): a is MediaAttachment & { url: string; encryption: AttachmentEncryption } => !!a.url && !!a.encryption,
-      )
-      .map((a) => ({ url: a.url, ...a.encryption }));
+    if (attachments.length) factory = factory.attachments(attachments);
 
     let rumor: EventTemplate = await factory;
     if (subject !== undefined) rumor = await includeSubject(subject)(rumor);
@@ -293,11 +275,67 @@ export class CommunityMessaging {
     rumor = await bindToChannel(channelId, initial.epoch)(rumor);
     rumor = await includeMediaEncryption(encryption)(rumor);
     operation.check();
+    return await this.publishUploaded(channelId, rumor, initial, operation, attachments.length > 0);
+  }
+
+  /** Encrypt and upload `files` through the uploader to the community's upload targets, in order, reporting progress
+   *  across the whole send. Resolves to the text with each attachment URL appended on its own line, the attachments
+   *  for NIP-92 `imeta` tags, and the client-encryption fields to decorate them with. */
+  private async uploadAttachments(
+    files: readonly Blob[] | undefined,
+    text: string,
+    initial: ReturnType<CommunityMessaging["coordinate"]>,
+    options: { onUploadProgress?: (progress: ConcordUploadProgress) => void },
+    operation: WriteOperation,
+  ): Promise<{ content: string; attachments: MediaAttachment[]; encryption: MediaEncryption[] }> {
+    let content = text;
+    const attachments: MediaAttachment[] = [];
+    if (!files?.length) return { content, attachments, encryption: [] };
+    const uploader = this.host.uploader;
+    if (!uploader) throw new Error("no uploader configured: cannot send file attachments");
+    const targets = await operation.wait(
+      this.host.uploadTargets?.(operation.signal) ??
+        chooseUploadTargets(getCommunityMediaServers(this.host.authority.current.state.metadata), []),
+    );
+    for (let i = 0; i < files.length; i++) {
+      let phase: ConcordUploadProgress["phase"] | undefined;
+      // Each phase is reported once per file, even when the uploader repeats the one the library announced.
+      const emit = (next: ConcordUploadProgress["phase"]) => {
+        if (next === phase) return;
+        phase = next;
+        options.onUploadProgress?.({ total: files.length, done: i, phase });
+      };
+      emit("encrypting");
+      operation.check();
+      const attachment = await operation.wait(
+        uploader.upload(files[i], initial.material.community_id, { targets, onProgress: emit }),
+      );
+      if (!attachment.url) throw new Error("uploader did not return a url");
+      attachments.push(attachment);
+      options.onUploadProgress?.({ total: files.length, done: i + 1, phase: phase ?? "uploading" });
+      content = content ? `${content}\n${attachment.url}` : attachment.url;
+    }
+    const encryption = attachments
+      .filter(
+        (a): a is MediaAttachment & { url: string; encryption: AttachmentEncryption } => !!a.url && !!a.encryption,
+      )
+      .map((a) => ({ url: a.url, ...a.encryption }));
+    return { content, attachments, encryption };
+  }
+
+  /** Publish a rumor whose attachments (if any) were already uploaded. */
+  private async publishUploaded(
+    channelId: string,
+    rumor: EventTemplate,
+    initial: ReturnType<CommunityMessaging["coordinate"]>,
+    operation: WriteOperation,
+    uploaded: boolean,
+  ): Promise<string> {
     try {
       return await this.publish(channelId, rumor, initial, { operation });
     } catch (error) {
       // Attachment upload is an external effect even though the chat publication has not committed.
-      if (attachments?.length && error instanceof ConcordChannelNotReadyError) {
+      if (uploaded && error instanceof ConcordChannelNotReadyError) {
         throw new Error("channel readiness changed after attachment upload", { cause: error });
       }
       throw error;
@@ -314,18 +352,39 @@ export class CommunityMessaging {
     return this.sendMessage(channelId, body, { ...options, subject: title });
   }
 
-  /** Reply to a channel thread with a NIP-22 kind 1111 comment and optional custom emoji definitions; resolves to the
-   *  reply's rumor ID. A parent whose `channel` tag names another channel rejects before anything is built or
-   *  signed. */
+  /** Reply to a channel thread with a NIP-22 kind 1111 comment (CORD-03 §3), with optional custom emoji definitions
+   *  and file attachments; resolves to the reply's rumor ID. Files go exactly as on {@link sendMessage}: encrypted
+   *  and uploaded to the community's upload targets before the reply is published, their URLs appended to the body
+   *  and described by NIP-92 `imeta` tags carrying the decryption fields. A parent whose `channel` tag names another
+   *  channel rejects before anything is uploaded, built or signed. */
   async replyToThread(
     channelId: string,
     parent: Rumor,
     body: string,
     emojis?: Emoji[],
-    options?: ConcordWriteOptions,
+    options: ConcordThreadReplyOptions = {},
   ): Promise<string> {
     assertTargetChannel(channelId, parent);
-    return this.publishBound(channelId, 1111, () => CommentFactory.create(parent, body, { emojis }), options);
+    if (!options.files?.length) {
+      return this.publishBound(channelId, 1111, () => CommentFactory.create(parent, body, { emojis }), options);
+    }
+    const operation = new WriteOperation(options.signal);
+    operation.check();
+    const initial = this.coordinate(channelId);
+    await operation.wait(this.preflight(channelId, 1111));
+    const { content, attachments, encryption } = await this.uploadAttachments(
+      options.files,
+      body,
+      initial,
+      options,
+      operation,
+    );
+    let rumor: EventTemplate = await CommentFactory.create(parent, content, { emojis });
+    rumor = await addMediaAttachments(attachments)(rumor);
+    rumor = await bindToChannel(channelId, initial.epoch)(rumor);
+    rumor = await includeMediaEncryption(encryption)(rumor);
+    operation.check();
+    return await this.publishUploaded(channelId, rumor, initial, operation, true);
   }
 
   /** React to a message with an emoji or a custom emoji reference; resolves to the reaction's rumor ID. A target

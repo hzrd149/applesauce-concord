@@ -14,8 +14,8 @@ Run them all with `deno task test:e2e`, one area with `deno task test e2e/<area>
 - `bans/` — Banlist writes: batch bans, serialized and rate-limited editions, rank checks, and re-healing bans lost to
   concurrent heads across restarts and devices.
 - `channels/` — Channel handles: categories and sidebar moves, forum posts and view modes, private channels and their
-  status, private history after a channel goes public, community-wide local reply routing, typing/voice ephemerals, and
-  pins.
+  status, private history after a channel goes public, community-wide local reply routing, encrypted attachments on
+  thread replies, typing/voice ephemerals, and pins.
 - `client/` — `ConcordClient` as a whole: community management and joins (`client.test.ts`), owned lifecycle and
   disposal, creation recovery beside silent publishing peers, leaving dissolved communities with persistent terminal
   evidence, background diagnostics, and per-account envelope storage and erasure.

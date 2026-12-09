@@ -421,8 +421,8 @@ see [Messaging](./messaging).
 
 ## Reading encrypted media
 
-For a channel message rumor, `parseImeta(message.tags)` returns attachments keyed by URL. Pass a map value directly to
-`channel.media.load()` to read the file.
+For a channel message or thread reply rumor, `parseImeta(message.tags)` returns attachments keyed by URL. Pass a map
+value directly to `channel.media.load()` to read the file.
 
 ```ts
 import { ConcordClient, Media } from "@applesauce/concord/client";

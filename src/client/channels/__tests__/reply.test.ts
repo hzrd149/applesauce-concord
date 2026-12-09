@@ -41,8 +41,13 @@ function fixture(rows: Rumor[] = []) {
         calls.push({ type: "chat", channel: view.channel_id, options });
         return Promise.resolve(id(100));
       },
-      replyToThread(parent: Rumor, text: string): Promise<string> {
-        calls.push({ type: "thread", channel: view.channel_id, parent, options: { text } });
+      replyToThread(
+        parent: Rumor,
+        text: string,
+        _emojis: unknown,
+        options: Omit<ConcordChannelSendOptions, "text">,
+      ): Promise<string> {
+        calls.push({ type: "thread", channel: view.channel_id, parent, options: { text, ...options } });
         return Promise.resolve(id(101));
       },
     } as unknown as ConcordChannel;
@@ -92,6 +97,17 @@ describe("community message routing", () => {
       });
       expect(f.calls[0].parent).toBe(target);
     }
+  });
+
+  it("passes files and upload progress through to a thread reply", async () => {
+    const target = rumor(11);
+    const f = fixture([target]);
+    const files = [new Blob(["file"])];
+    const onUploadProgress = () => {};
+    expect(await replyToCommunityMessage(f.host, target.id, { text: "with file", files, onUploadProgress }))
+      .toEqual({ id: id(101), channel: "chat", thread: target.id });
+    expect(f.calls[0]).toMatchObject({ type: "thread", parent: target, options: { text: "with file", files } });
+    expect(f.calls[0].options?.onUploadProgress).toBe(onUploadProgress);
   });
 
   it("routes a child through its actual local root and preserves the immediate parent", async () => {
@@ -162,10 +178,10 @@ describe("community message routing", () => {
 
   it("rejects unsupported thread fields and caller-chosen parents without publishing", async () => {
     const target = rumor(11);
-    for (const extra of [{ roles: [id(1)] }, { files: [new Blob()] }, { subject: "" }]) {
+    for (const extra of [{ roles: [id(1)] }, { subject: "" }]) {
       const f = fixture([target]);
       await expect(replyToCommunityMessage(f.host, target.id, { text: "no", ...extra })).rejects.toThrow(
-        "text and custom emoji",
+        "not roles or subject",
       );
       expect(f.calls).toEqual([]);
     }

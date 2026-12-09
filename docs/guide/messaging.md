@@ -175,8 +175,8 @@ threaded replies get thread replies; replying to a child needs its matching root
 This convenience routing policy is separate from forum-feed filtering.
 
 Pass existing channel send fields, including `signal`, but not `replyTo`: the target id chooses the parent. Chat replies
-support the usual files, Role mentions and subject; thread replies support text and custom emoji only, and reject files,
-Role mentions or a subject rather than silently dropping them.
+support the usual files, Role mentions and subject; thread replies support text, files and custom emoji, and reject Role
+mentions or a subject rather than silently dropping them.
 
 ## Public and private channels
 
@@ -367,8 +367,8 @@ once; self-authored messages and banned authors return none. This helper does no
 participation state; reasons select discussion, never authorize an operator, and edits must not trigger a new
 notification.
 
-- `replyToThread(channelId, parent, text, emojis?)`: a threaded reply to a root, message or reply, with optional custom
-  emoji.
+- `replyToThread(channelId, parent, text, emojis?, { files })`: a threaded reply to a root, message or reply, with
+  optional custom emoji and attachments.
 - `react(channelId, target, reaction)`: a reaction, as a string or a custom emoji.
 - `editMessage(channelId, target, text, emojis?)`: an edit of your own message (pass the message or its id), with
   optional custom emoji definitions for the replacement body.
@@ -401,9 +401,17 @@ await community.messaging.sendEvent(channelId, template, { ephemeral: true })
 
 ## Attachments
 
-Sending files needs an `uploader` in the client options (see [Storage and media](./storage)). Files are encrypted and
-uploaded one by one before the message is published; if any upload fails, nothing is sent. Each file's URL is appended
-to the message text on its own line, and its decryption key travels in an `imeta` tag inside the encrypted message.
+Sending files needs an `uploader` in the client options (see [Storage and media](./storage)). Chat messages and thread
+replies both take files:
+
+```
+await channel.sendMessage({ text, files })
+await channel.replyToThread(parent, text, undefined, { files, onUploadProgress })
+```
+
+Files are encrypted and uploaded one by one before the message is published; if any upload fails, nothing is sent. Each
+file's URL is appended to the message text on its own line, and its decryption key travels in an `imeta` tag inside the
+encrypted message.
 
 To show an attachment from a `messages$` row, ask the channel for its verified, decrypted file:
 
@@ -456,7 +464,7 @@ Good to know:
 - `send()` clears the draft only if it was not edited while sending, so text typed during an upload is kept. If the send
   fails, the draft stays.
 - Channel drafts retain Role ids in `roles`; `send()` validates them against current Roles and the `@Name` text.
-- Thread reply drafts send text and custom emoji through `replyToThread`; `send()` rejects attachments, reply parents,
+- Thread reply drafts send text, custom emoji and attachments through `replyToThread`; `send()` rejects reply parents,
   subjects and Role mentions.
 - Drafts are stored as plaintext on the device; they are encrypted only when sent.
 - Saving the same attachment again does not rewrite it, so saving on every keystroke is fine.

@@ -71,6 +71,9 @@
 
 ### Added
 
+- Thread replies can carry encrypted file attachments: pass `files` (and optionally `onUploadProgress`) in the options
+  of `channel.replyToThread`, `community.messaging.replyToThread` or `community.reply`, or save them on a thread reply
+  draft, and they upload and land in `imeta` tags exactly as on `sendMessage`, readable with `channel.media.load`.
 - `channel.media.load` takes an `onDownload` callback that fires only when the file is actually fetched, never for a
   cached file or a host the network policy refuses.
 
