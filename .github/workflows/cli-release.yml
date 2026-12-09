@@ -23,7 +23,7 @@ jobs:
     env:
       ASSET: concord-${{ matrix.os }}-${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.9.8
@@ -65,7 +65,7 @@ jobs:
           "$npm_config_prefix/bin/concord" update --dry-run --json | jq -e '.method == "npm"'
           bun add --global "$archive"
           "$BUN_INSTALL/bin/concord" update --dry-run --json | jq -e '.method == "bun"'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ASSET }}
           path: assets/
@@ -77,8 +77,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: assets
           merge-multiple: true
