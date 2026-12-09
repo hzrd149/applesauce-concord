@@ -1,4 +1,6 @@
 import { ensureDirs, type Paths } from "../paths.ts";
+import { tryConnect } from "../rpc/connect.ts";
+import { CliError } from "../rpc/errors.ts";
 import type { MethodName, Params, Result } from "../rpc/methods.ts";
 import type { DaemonStatus } from "../rpc/types.ts";
 import { VERSION } from "../version.ts";
@@ -52,15 +54,23 @@ export function emptySession(): DaemonSession {
 }
 
 /**
- * Run the daemon in this process until stopped. Exactly one daemon runs per data directory: the loser of the lock
- * returns `"already-running"` without touching the socket.
+ * Run the daemon in this process until stopped. A foreground run refuses a busy data directory;
+ * a background start waits to acquire it or find a listening peer.
  */
 export async function runDaemon(paths: Paths, options: RunDaemonOptions = {}): Promise<RunDaemonResult> {
   await ensureDirs(paths);
-  const lock = await Deno.open(paths.lock, { create: true, write: true, mode: 0o600 });
-  if (!(await lock.tryLock(true))) {
-    lock.close();
-    return "already-running";
+  using lock = await Deno.open(paths.lock, { create: true, write: true, mode: 0o600 });
+  const deadline = Date.now() + 20_000;
+  while (!(await lock.tryLock(true))) {
+    if (!options.background) return "already-running";
+    // Another starter may be opening the listener, or the old daemon may have closed it while draining.
+    const peer = await tryConnect(paths);
+    if (peer) {
+      await peer.close();
+      return "already-running";
+    }
+    if (Date.now() >= deadline) throw new CliError("TIMEOUT", "Timed out waiting for daemon ownership");
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
   const startedAt = Math.floor(Date.now() / 1000);
@@ -130,7 +140,6 @@ export async function runDaemon(paths: Paths, options: RunDaemonOptions = {}): P
     options.signal?.removeEventListener("abort", stop);
     await Deno.remove(paths.socket).catch(() => {});
     await Deno.remove(paths.pid).catch(() => {});
-    lock.close();
     log("stopped");
   }
   return "stopped";

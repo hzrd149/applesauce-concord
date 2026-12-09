@@ -78,6 +78,7 @@ concord daemon stop
 ```
 
 - One daemon runs per data directory: `~/.local/share/concord`, `$CONCORD_HOME`, or `--data-dir <dir>`.
+- `daemon restart` waits for the old daemon to release the data directory and reports the replacement's status.
 - A data directory is one identity. Use a separate one for each identity you want to run side by side;
   `--profile <name>` is shorthand for the directory `concord-<name>` beside the default one.
 - Storage is SQLite inside the data directory, so memberships and message history survive restarts. The directory is

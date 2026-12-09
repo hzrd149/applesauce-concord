@@ -85,6 +85,11 @@ export class RpcClient implements Disposable {
     }
   }
 
+  /** Whether this connection has closed, including a disconnect initiated by the daemon. */
+  get closed(): boolean {
+    return this.#closed;
+  }
+
   /** Close the connection; in-flight calls reject. */
   async close(): Promise<void> {
     this.#closed = true;

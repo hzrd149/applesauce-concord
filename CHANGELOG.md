@@ -130,6 +130,7 @@
 
 ### Fixed
 
+- `concord daemon restart` now starts a usable replacement even when the previous daemon takes time to shut down.
 - `concord watch` reconnects when the daemon replaces its client in-process (a `config set` reload or a signer change)
   instead of silently watching the disposed one, and never resumes a cursor across signers: `watch` takes a `signer`
   parameter, saved cursors record the signer they belong to, and the CLI starts the cursor over when the daemon's

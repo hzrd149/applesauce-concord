@@ -11,18 +11,18 @@ async function stopDaemon(paths: Paths, timeout = 20_000): Promise<boolean> {
   if (!rpc) return false;
   try {
     await rpc.call("daemon.stop", {});
+    // Wait for this owner's disconnect: another starter can already be listening at the same path.
+    const deadline = Date.now() + timeout;
+    while (!rpc.closed) {
+      if (Date.now() >= deadline) {
+        throw new CliError("TIMEOUT", "The daemon did not stop in time", `Check ${paths.log}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return true;
   } finally {
     await rpc.close();
   }
-  // The daemon releases its socket last, after draining the client.
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    const probe = await tryConnect(paths).catch(() => undefined);
-    if (!probe) return true;
-    await probe.close().catch(() => {});
-  }
-  throw new CliError("TIMEOUT", "The daemon did not stop in time", `Check ${paths.log}`);
 }
 
 async function startDaemon(options: unknown, debug: boolean | string | undefined): Promise<void> {
