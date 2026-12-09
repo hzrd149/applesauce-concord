@@ -4,301 +4,102 @@
 
 ### Breaking Changes
 
-- The library no longer reads or writes a top-level `blossom_servers` metadata field: a community's media servers are
-  stored in `custom.blossom_servers` until the Concord spec defines a field for them, read with
-  `getCommunityMediaServers` or `community.mediaServers$` (entries that are not http(s) URLs, carry credentials, or come
-  after the first 8 valid ones are ignored) and written with `community.admin.setMediaServers` or
-  `mediaServersPatch(urls)`, which keep other `custom` keys.
-
-- `community.admin.editMetadata` now merges `custom` key by key instead of replacing it, so other clients' keys survive
-  an edit; set a key to `undefined` to remove it.
-
 - The library now encrypts every attachment and community image itself, so `ConcordUploader` becomes
-  `upload(blob, { sha256, communityId, targets, signal }) => Promise<{ url }>`: it receives only the ciphertext and must
-  store it (on `targets.servers`, in order) and return its http(s) URL, any other returned field is ignored, a URL whose
-  path ends in a different 64-hex hash is refused, and `onProgress` is gone because the library reports both the
-  `"encrypting"` and `"uploading"` phases.
-
-- `sendMessage`, `replyToThread`, draft sends and `setCommunityImage` now reject a file larger than the new
-  `Media.MAX_UPLOAD_BYTES` (32 MiB less 16 bytes) with a `RangeError` before encrypting or uploading it, since members
-  on the default read limit could not open it.
-
-- A custom `CryptoBackend` built without `createCryptoBackend` must now also provide `encryptAesGcm`, which the library
-  uses with the backend's `randomBytes` and `digest` to encrypt uploads.
-
-- Call `channel.unreadMessages$()` and `community.unreadMentions$()` instead of subscribing to the properties directly;
-  each returns the newest 100 unread rows by default and accepts `{ limit }` independently of badge counts.
-
-- The custom envelope storage seam is removed: `Envelopes.createEnvelopeDatabase`, `Backend`, `Transaction`,
-  `envelopeTableSchema`, `compareKey` and `ENVELOPE_SCHEMA_VERSION` are gone, so use the built-in memory, IndexedDB or
-  SQLite envelope databases.
-- The SQLite envelope database's `tablePrefix` option is removed: give each account and community its own database file,
-  whose tables now have plain names such as `envelopes` and `rumors` (files with the default prefix are renamed in place
-  on open, and files with a custom prefix are refused with an error naming it).
-- Relays from invite links, invite bundles, community metadata and a Direct Invite recipient's inbox lists are refused
-  by `joinByLink`, `joinByBundle`, community relay adoption and invite delivery when they point at the local machine or
-  a private network, whatever the scheme (including `wss://localhost`, single-label names such as `nas`, `.local`,
-  `.internal`, `.lan` and private IP literals); pass a `networkPolicy` to allow your own LAN hosts.
-- `isSafeInviteRelayURL` is removed, and `decodeFragment`, `parseInviteLink`, `validateInviteBundle` and
-  `rebuildByRules` now check only that relays are well-formed `ws://`/`wss://` URLs, so apps that dial relays from them
-  directly should pass them through `filterRelays`.
-- `ConcordClient` and `ConcordCommunity` now refuse media URLs (attachments, icons and banners) on local or private
-  hosts before calling the app's `mediaTransport`, reporting the new unavailable reason `"refused"`, and drop such
-  community upload servers, failing uploads with a `ConcordMediaRefused` error when none is left (the user's own kind
-  10063 list is never filtered), so LAN media and uploads need a `networkPolicy` that allows those hosts.
-
-### Changed
-
-- A community's relay URLs are now held and exposed in one normalized form (`wss://relay.example/`, as applesauce's
-  `normalizeRelayUrl` writes them) in `community.material.relays`, `community.relays$`, the Community List, invite
-  bundles and new community metadata, and the client's configured `relays` are normalized the same way, so compare relay
-  URLs with `sameRelaySet` or normalize your own before matching them; invite links still use the stock-set flag and the
-  short relay codes, and their bootstrap relays decode as before.
-
-- `Media.createFetchMediaTransport` (and the CLI's `concord media get`) now downloads from allowlisted plain `http://`
-  origins as well as `https://`, so communities can use self-chosen HTTP or `.onion` media servers.
-
-- Envelope database `count()` uses a single snapshot and returns filtered totals without paging through results or
-  accumulating the matching rumors in memory.
-
-- Small exact-ID envelope and rumor queries use bounded primary-key lookups instead of scanning unrelated stored rows.
-
-- Channel windows preserve cached reads across unrelated-channel commits and recycle unused dependency-query slots.
-
-- Covered resident and window views reuse committed matching wraps for retention updates and skip rereads for removals
-  outside their resident rows.
-
-- Channel timelines reuse bounded candidates and effect evidence across committed changes, refill missing edges, and
-  share matching subscriptions while isolating their outputs.
-
-- SQLite and IndexedDB envelope databases use a much smaller layout (SQLite stores messages in indexed columns so
-  channel, source and tag reads and scoped counts seek directly; IndexedDB drops two unused envelope indexes) and
-  migrate existing data in place on first open; run SQLite `VACUUM` once afterwards to shrink the file.
-
-- Covered envelope evidence views apply retention changes and removals without rereading storage, preserving other
-  retained wraps of the same rumor and reusing cached size and identity calculations for unchanged wraps.
-
-- Covered membership activity applies committed envelope changes without replaying its partition, keeping unaffected
-  members visible during removals and source changes.
-
-- Public and private channel admission reuses committed envelope rows for durable-input notifications, avoiding
-  redundant storage reads when complete receipts are available.
+  `upload(blob, { sha256, communityId, targets, signal }) => Promise<{ url }>`: it receives only ciphertext, stores it
+  on `targets.servers` and returns its URL (a URL ending in a different 64-hex hash is refused), and `onProgress` is
+  gone.
+- `sendMessage`, `replyToThread`, draft sends and `setCommunityImage` reject files larger than `Media.MAX_UPLOAD_BYTES`
+  (32 MiB less 16 bytes) with a `RangeError` before uploading anything.
+- A custom `CryptoBackend` not built with `createCryptoBackend` must now also provide `encryptAesGcm`.
+- A community's media servers move from the top-level `blossom_servers` field to `custom.blossom_servers` until the
+  Concord spec defines one: read them with `community.mediaServers$` or `getCommunityMediaServers` and write them with
+  `community.admin.setMediaServers` or `mediaServersPatch`.
+- `community.admin.editMetadata` merges `custom` key by key instead of replacing it; set a key to `undefined` to remove
+  it.
+- Relays, media and upload servers on the local machine or a private network (`localhost`, private IPs, `.local`,
+  `.lan`, single-label names and similar) are refused by default when joining from invites, adopting community relays,
+  delivering Direct Invites, downloading media (unavailable reason `"refused"`) and uploading (`ConcordMediaRefused`);
+  pass a `networkPolicy` to allow your own hosts.
+- `isSafeInviteRelayURL` is removed and invite decoders now only check that relays are well-formed `ws://`/`wss://`
+  URLs, so pass relays you dial from invites yourself through `filterRelays`.
+- The custom envelope storage seam (`Envelopes.createEnvelopeDatabase` and its backend types) is removed; use the
+  built-in memory, IndexedDB or SQLite envelope databases.
+- The SQLite envelope database's `tablePrefix` option is removed: give each account and community its own file (default
+  prefixes are migrated on open, custom ones are refused).
 
 ### Added
 
-- `encryptMedia(bytesOrBlob)` in `@applesauce/concord/helpers` encrypts one file with AES-256-GCM under a fresh key and
-  nonce and returns the ciphertext, its `sha256`, the plaintext's `originalSha256` and the `encryption` fields that
-  `decryptMedia` and `parseImeta` read, using the installed crypto backend (its new `encryptAesGcm` capability,
-  `randomBytes` and `digest`) so apps without WebCrypto can supply their own.
-- Thread replies can carry encrypted file attachments: pass `files` (and optionally `onUploadProgress`) in the options
-  of `channel.replyToThread`, `community.messaging.replyToThread` or `community.reply`, or save them on a thread reply
-  draft, and they upload and land in `imeta` tags exactly as on `sendMessage`, readable with `channel.media.load`.
-- `concord thread reply` takes `--file`, and `concord reply`/`message reply --file` to a message in a thread now sends a
-  thread reply with the files instead of failing; the daemon's `thread.reply` method takes an optional `files` list.
-- `channel.media.load` takes an `onDownload` callback that fires only when the file is actually fetched, never for a
-  cached file or a host the network policy refuses.
-- `community.communityRelays$` emits the community's own relays (what its invites carry), separate from
-  `community.relays$`, which also includes `extraRelays` and the previous relays a relay change keeps using for the rest
-  of the session; `concord community info` now lists the former as `relays` and the extra dialed ones as `also using`
-  (`transportRelays` in `--json`).
+- `networkPolicy` option on `ConcordClient`, `ConcordCommunity` and `Media.createFetchMediaTransport`, with
+  `defaultNetworkPolicy` to wrap and `filterRelays` for relays taken from invites.
+- Communities can choose their media servers with `community.admin.setMediaServers(urls | null)` (http, https and
+  `.onion`), and uploads go to them or else to the user's kind 10063 Blossom list, exposed as `community.uploadTargets$`
+  and `community.resolveUploadTargets()`.
+- `encryptMedia` in `/helpers` encrypts a file the same way the library does, through the installed crypto backend.
+- Thread replies can carry encrypted files through the `files` and `onUploadProgress` options of `replyToThread`,
+  `community.reply` and thread reply drafts.
+- `channel.media.load` takes an `onDownload` callback that fires only when a file is actually fetched.
+- `community.communityRelays$` emits the community's own relays, separate from the dialed set in `community.relays$`.
+- Unread state: `unread$` on channels and communities for badges, `unreadMessages$()` and `unreadMentions$()` for lists
+  (newest 100 by default, `{ limit }` to change), and `channel.markRead` / `community.markAllRead` to acknowledge them.
+- `community.findMessage` finds a message in local storage, and `community.reply` picks its channel and inline or thread
+  route for you.
+- Channel handles expose `setSync`, `resetSync` and `syncStatus$` to control current, live and historical message
+  loading, with client and community `channelSync` defaults.
+- `messageWindow$` and `timelineWindow$` take a `since` option (unix seconds) to read only newer messages.
+- `channel.writeReadiness$(action)` and `ConcordChannelNotReadyError` let chat writes proceed without waiting for global
+  authority.
+- `client.restored$` signals when saved memberships are usable, before relay-list reconciliation finishes.
+- Role mentions: `sendMessage` takes `roles`, drafts keep them, and `/helpers` adds `standingRoles` (also
+  `community.standingRoles$`) and `effectiveRoleMentions`.
+- `/helpers` adds `attentionReasons` (mentions, replies and participated threads) and `groupThreads` for building
+  notification and thread views.
+- `channel.pinEntry(id)` builds a pin proof without exposing channel keys.
+- `admin.createChannel` accepts a `topic`.
+- `admin.refound({ sever: true })` retires older invite links, invite links expose their original `epoch`, and
+  refounding results list `unrekeyedMembers` per private channel to review.
+- Messaging and administration writes accept an optional `signal` to cancel preparation.
+- Envelope `envelopes()` queries accept `rumorIds` to read several messages' wraps in one page, and retention changes
+  are reported through `changes$`.
+- Opt-in `:startup` debug traces show where startup time goes.
+- New `@applesauce/concord-cli` package: a `concord` command and background daemon for creating, joining, messaging
+  (with mentions and encrypted files), inviting and moderating from a terminal or an agent, with `--json` output, a
+  resumable `watch` feed, binaries and `concord update`; see the Command line guide.
 
-- `concord community media-servers show|set|clear` reads and changes the servers a community's uploads go to, and
-  `community info` lists them; `concord profile blossom show|set` reads and publishes your own Blossom server list (kind
-  10063); the daemon serves them as `community.mediaServers`, `community.setMediaServers`, `profile.blossomServers` and
-  `profile.setBlossomServers`.
-- `concord message reply` is the same command as `concord reply`, including `--file`.
+### Changed
 
-- `networkPolicy` option on `ConcordClient`, `ConcordCommunity` and `Media.createFetchMediaTransport`, with an exported
-  `defaultNetworkPolicy` (and `NetworkPolicy`/`NetworkUse` types) that apps wrap to allow local-network relays, media
-  and upload servers, and a `filterRelays(relays, policy)` helper for relays taken from invites.
-
-- The CLI's `concord config set allow-hosts <host…>` lets relays from invites and metadata, media downloads and upload
-  servers use the listed local or private hosts.
-
-- The CLI provides Linux and macOS binaries on tagged GitHub Releases and `concord update` for binary, Deno, npm and Bun
-  installs.
-
-- Communities can set their own media servers with `community.admin.setMediaServers(urls | null)` (http and https,
-  `.onion` included) and every upload's `ConcordUploader` call now gets `options.targets`: the community's servers, else
-  the user's kind 10063 Blossom list, also available as `community.uploadTargets$` and
-  `community.resolveUploadTargets()` for apps that call their uploader directly.
-
-- Envelope database `envelopes()` queries accept `rumorIds` to read the wraps of up to 32 rumors in one page, grouped by
-  rumor; channel windows and Control floor restoration now use it instead of one read per message.
-
-- Use `unread$` for badges, `unreadMessages$` and `unreadMentions$` for lists, and `markRead` or `markAllRead` to
-  acknowledge the local snapshot a user saw.
-
-- `ConcordClient` now reuses every signer decryption through `decryptionCache` (and in memory without one), so rekeys,
-  channel key deliveries and other protocol material are no longer sent to the user's signer again after a reload.
-
-- Refounding results report `unrekeyedMembers` per private channel so administrators can review and restore access that
-  could not be established from local evidence.
-
-- `admin.refound({ sever: true })` retires older creator-owned invite links, while links minted at the new epoch or
-  later remain usable.
-
-- Invite links expose their original community `epoch`, preserved in the encrypted Invite List and unchanged by bundle
-  refreshes.
-
-- Envelope retention transitions expose bounded final rows and removals through per-partition receipts and `changes$`,
-  allowing consumers to use committed effects without confirmation reads.
-
-- `client.restored$` signals when local memberships and their engines are available so community consumers can start
-  before relay-list reconciliation finishes.
-
-- `channel.writeReadiness$(action)` exposes reactive channel-write dependencies, with `ConcordChannelNotReadyError` for
-  transient refusals before publication effects, so chat writes can proceed without the global authority wait.
-
-- `attentionReasons` accepts a caller-verified `root` for thread ownership and mentions, with `null` suppressing
-  unverified author-tag fallback when the root cannot be resolved.
-
-- Opt-in `:startup` debug traces distinguish local replay, relay and AUTH-handler work, dependencies, durable drainage
-  and readiness milestones without event content or key material.
-
-- `community.findMessage` finds an exact message in readable local channel storage, and `community.reply` chooses its
-  channel and inline or threaded reply route while returning the published id and route.
-
-- Channel handles expose `setSync`, `resetSync` and `syncStatus$` for independent current, live and historical message
-  acquisition, with client/community `channelSync` defaults and shared foreground-aware catchup admission.
-
-- Messaging and community administration writes accept an optional `signal` to cancel preparation while preserving
-  existing return values and completing delivery after their first committed step.
-
-- `groupThreads` in `/helpers` groups projected message rows into local threads with reply counts and millisecond
-  activity ordering while preserving caller metadata.
-
-- `attentionReasons` in `/helpers` selects mention, Role, reply and participated-thread attention from original message
-  tags, current edited text and caller-supplied context without loading data or owning notification state.
-
-- `effectiveRoleMentions` in `/helpers` applies current Role notification rules using caller-supplied standing Roles,
-  author permissions and ban state.
-
-- `standingRoles(state)` in `/helpers` and `community.standingRoles$` select verified current Roles without copying
-  authority filtering into apps.
-
-- `channel.pinEntry(id)` builds a pin proof from a locally visible message or threaded reply without exposing channel
-  keys.
-
-- `ConcordMessageDraft.roles` preserves Role mentions in every draft store and sends them through `sendMessage`.
-
-- `admin.createChannel` accepts a `topic` option of at most 1024 UTF-8 bytes in the channel's first edition.
-
-- `messageWindow$` and `timelineWindow$` take a `since` option (unix seconds) that reads only messages created at or
-  after that time and stops the local store scan there, so catching up costs only what is new.
-
-- Channel writes (`sendMessage`, `replyToThread`, `react`, `editMessage`, `deleteMessage`, and the community `messaging`
-  equivalents) now resolve to the published rumor id instead of nothing, as `sendEvent` already did.
-
-- `concord watch` is now a resumable wake-up feed for agents: it survives daemon restarts without losing or repeating
-  messages, filters to what concerns you with `--for-me` (mentions, Role mentions, replies, your threads, reactions),
-  narrows by channel or thread, and can block until the next event with `--once`, `--cursor` and `--timeout`.
-
-- `concord message send`, `message edit` and `thread` posts resolve `@name`, `@npub` and hex-pubkey mentions of members
-  and `@Role` mentions from a locally indexed member directory, and read commands show authors and mentions by name.
-
-- `sendMessage` takes a `roles` option to mention Roles by id, written as role tags beside text that names each Role.
-
-- The CLI can now run directly from a GitHub checkout URL with `cli/run.ts` or as a standalone executable built with
-  `deno task cli:compile`, including automatic background daemon startup.
-
-- New `@applesauce/concord-cli` package: a `concord` command backed by a per-identity background daemon that keeps a
-  `ConcordClient`, its signer (local key or NIP-46) and SQLite storage alive, for creating, joining, messaging, inviting
-  and moderating communities and managing your public profile and community nicknames from a terminal or an agent, with
-  `--json` output; see the Command line guide.
+- Channel writes (`sendMessage`, `replyToThread`, `react`, `editMessage`, `deleteMessage`) resolve to the published
+  rumor id.
+- Relay URLs are held and exposed in one normalized form (`wss://relay.example/`), so compare them with `sameRelaySet`
+  or normalize your own first; invite links encode as before.
+- `Media.createFetchMediaTransport` also downloads from allowlisted `http://` origins, so communities can use HTTP or
+  `.onion` media servers.
+- `ConcordClient` caches every signer decryption through `decryptionCache` (in memory without one), so rekeys and key
+  deliveries are not sent to the signer again after a reload.
+- Channel messages, Control changes and Guestbook entries return once the first relay accepts them, and are re-sent to
+  any relay that missed them, with backoff and across restarts.
+- SQLite and IndexedDB envelope databases use a much smaller layout and migrate in place on first open; run SQLite
+  `VACUUM` once afterwards to shrink the file.
+- Startup, live subscriptions, channel timelines, envelope views and counts do much less storage and relay work, and
+  live subscriptions no longer re-download history.
 
 ### Fixed
 
-- `concord media get` no longer prints a downloading line for an attachment whose host the network policy refuses, and
-  the `message send --reply-to` hint for a thread message now quotes community and channel names that need it.
-- `concord community info` (and `community.relays$`) no longer lists a community's relays differently after a restart
-  that lets the client adopt relays its network policy used to refuse than after a fresh join.
-
-- `concord message list` and the other human message views no longer show the file URLs a message with attachments
-  carries as its text; `--json` content is unchanged.
-
-- Uploads now see a Blossom server list (kind 10063) the user published from another app without a restart:
-  `community.resolveUploadTargets()` and file sends ask relays for the user's newest list each time, use a cached list
-  at once, and stop waiting as soon as relays answer without one.
-
-- `onUploadProgress` from `sendMessage` and `community.reply` now reports each file's phase once, even when the uploader
-  also announces the phase the library already reported.
-- `concord message send --file` and `concord reply --file` report each file's encrypting and uploading once and in
-  order, fail with a hint before encrypting anything when there is no upload server, and report every server refusing
-  the files with an error naming them instead of `INTERNAL`: the new `REFUSED` code when retrying would be refused
-  again, `TIMEOUT` when the servers were unreachable or failed with server errors; uploads never follow redirects.
-
-- `concord message send --file` and `concord reply --file` now upload to Blossom servers that refuse the BUD-06 upload
-  check or the unpadded authorization token, such as flower-cache and `nak serve --blossom`.
-
-- `concord daemon restart` now starts a usable replacement even when the previous daemon takes time to shut down.
-- `concord watch` reconnects when the daemon replaces its client in-process (a `config set` reload or a signer change)
-  instead of silently watching the disposed one, and never resumes a cursor across signers: `watch` takes a `signer`
-  parameter, saved cursors record the signer they belong to, and the CLI starts the cursor over when the daemon's
-  identity changed.
-
-- Community-level `messaging.replyToThread`, `react`, `editMessage` and `deleteMessage` now reject a full rumor target
-  whose `channel` tag names a different channel before anything is signed, matching the channel-handle guard, while
-  bare-id and `{ id, kind }` edit targets keep publishing without a cross-channel lookup.
-
-- Invite previews and joins now always read bundle expiry in Unix milliseconds; Invite List entries and `expiresAt` API
-  fields remain in Unix seconds.
-
-- Resident and window envelope views preserve `beforeProtocol` paging boundaries when applying committed updates.
-
-- Fresh bundle and Direct Invite recovery, including upgraded saved memberships without retirement history,
-  conservatively retire creator links older than the acquired root epoch and preserve that floor through ordinary
-  refoundings.
-
-- `banMembers(..., { refound: true })` checks held private-channel rotation authority and access before publishing the
-  ban or stripping roles.
-
-- `banMembers(..., { refound: true })` always blocks older invite links from receiving fresh keys, preserving that
-  protection across retries, late evidence and restarts.
-
-- Refounding installs the initiator's confirmed private-channel successors before completing, without requiring a relay
-  echo.
-
-- `admin.refound()` also rotates held legacy private-channel keys to evidenced channel-role holders and recorded
-  explicit deliveries, excluding banned members.
-
-- Rekey helpers validate severing marks and preserve them across chunk replacements so callers can identify rotations
-  that retire older invite links.
-
-- Envelope views filtered by `hasHeldSource` withdraw unconfirmed rows while reconciling updates from receipt-less
-  storage adapters.
-
-- Membership activity reconciles rejected committed updates instead of reporting stale ready state after a storage
-  revision gap or resident-budget overflow.
-
-- Channel windows retry stale local reads with capped backoff during sustained shared-storage changes without waiting
-  for another message in that channel.
-
-- Plane publications, including channel messages and community creation recovery, proceed after the first relay accepts
-  while remaining relay sends stay owned for drainage and delivery tracking.
-
-- `client.createNewCommunity` keeps setup private until confirmed and resumes interrupted creation with its saved
-  identity and publications on the next start instead of listing an incomplete community.
-
-- `client.leave` can remove a dissolved community while retaining verified dissolution evidence to reject stale
-  invitations and rejoining after cleanup or restart.
-
-- Community startup dispatches current authority acquisition before bulk catchup without waiting for every relay, and
-  `historySync: "off"` stops new predecessor message reads after epoch transitions while admitted writes drain.
-
-- Community and private channel live subscriptions now ask relays only for new gift wraps instead of re-downloading each
-  plane's full history every time they open, which cut redundant startup traffic and relay load.
-
-- Your own channel messages, Control changes and Guestbook entries that failed to publish, or reached only some relays,
-  are now re-sent unchanged to the missing community relays (with backoff, on reconnect and after restart) instead of
-  staying local, which also stops other members seeing gaps in role and invite history.
-- Role, Grant, overwrite and kick writes no longer fail with "channel policy mutation requires settled Control evidence"
-  while only an unrelated entity (such as a member's invite registry) is waiting on missing history.
-- `admin.activateRolesV2()` now stops an in-flight migration when its source Roles, Channels, epoch or verified state
-  changes.
-
-- The CLI's `concord status --watch` now asks its watch stream for status changes, so it keeps printing client and
-  community phase updates after the initial snapshot instead of falling silent.
+- `client.createNewCommunity` keeps a community private until it is confirmed and resumes an interrupted creation on the
+  next start.
+- `client.leave` can remove a dissolved community while still rejecting stale invites to it.
+- Community startup no longer waits for bulk history before loading current authority, and `historySync: "off"` stops
+  older reads after an epoch change.
+- Role, Grant, overwrite and kick writes no longer fail while unrelated history is still missing.
+- `admin.activateRolesV2()` stops when its source Roles, Channels or epoch change mid-migration.
+- `banMembers(..., { refound: true })` checks rotation authority before publishing and always blocks older invite links
+  from receiving fresh keys.
+- `admin.refound()` installs the new private-channel keys without waiting for a relay echo and also rotates held legacy
+  private-channel keys.
+- Community-level `replyToThread`, `react`, `editMessage` and `deleteMessage` reject a target from another channel
+  before signing.
+- Invite previews and joins always read bundle expiry in milliseconds.
+- Envelope views, membership activity and channel windows keep paging boundaries and recover correctly from storage gaps
+  and sustained changes.
 
 ## 0.3.0 - 2026-11-30
 
