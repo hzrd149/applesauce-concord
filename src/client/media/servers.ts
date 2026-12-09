@@ -16,6 +16,7 @@ import {
   takeUntil,
 } from "rxjs";
 import { chooseUploadTargets, type ConcordUploadTargets, sameUploadTargets } from "../../helpers/media-servers.ts";
+import { allowsURL, defaultNetworkPolicy, type NetworkPolicy } from "../../helpers/network-policy.ts";
 
 /** How long an upload waits for the user's server list when the community sets none and the list is still loading. */
 export const USER_MEDIA_SERVERS_WAIT_MS: number = 5_000;
@@ -80,16 +81,21 @@ export function cachedUserMediaServers$(eventStore: EventStore, pubkey: string):
 }
 
 /**
- * The live targets for one community. While the community sets servers the user's list is only read from the store
- * (for `fallback`); otherwise it is loaded through the store's loader while observed, unless `loadUser` is false.
+ * The live targets for one community. Servers `policy` refuses for `"upload"` are dropped from both lists first, so a
+ * community whose servers are all refused counts as setting none. While the community sets servers the user's list is
+ * only read from the store (for `fallback`); otherwise it is loaded through the store's loader while observed, unless
+ * `loadUser` is false.
  */
 export function uploadTargets$(
   community$: Observable<string[]>,
   eventStore: EventStore,
   pubkey: string,
   loadUser = true,
+  policy: NetworkPolicy = defaultNetworkPolicy,
 ): Observable<ConcordUploadTargets> {
+  const allowed = (url: string | URL) => allowsURL(policy, url, "upload");
   return community$.pipe(
+    map((community) => community.filter(allowed)),
     switchMap((community) =>
       combineLatest([
         of(community),
@@ -98,7 +104,7 @@ export function uploadTargets$(
           : userMediaServers$(eventStore, pubkey),
       ])
     ),
-    map(([community, user]) => chooseUploadTargets(community, user)),
+    map(([community, user]) => chooseUploadTargets(community, user?.filter(allowed))),
     distinctUntilChanged(sameUploadTargets),
   );
 }
@@ -113,6 +119,8 @@ export interface SnapshotUploadTargetsOptions {
   signal?: AbortSignal;
   /** Ends any background load of a missed list, e.g. when the community is disposed. */
   until?: Observable<unknown>;
+  /** Which upload hosts may be used; defaults to {@link defaultNetworkPolicy}. */
+  networkPolicy?: NetworkPolicy;
 }
 
 /**
@@ -130,7 +138,7 @@ export function snapshotUploadTargets(
   const { signal, eventStore, pubkey } = options;
   if (signal?.aborted) return Promise.reject(signal.reason);
   const canWait = eventStore.eventLoader !== undefined && !isMissed(eventStore, pubkey);
-  let source = uploadTargets$(community$, eventStore, pubkey, canWait);
+  let source = uploadTargets$(community$, eventStore, pubkey, canWait, options.networkPolicy);
   if (options.until) source = source.pipe(takeUntil(options.until));
   return new Promise<ConcordUploadTargets>((resolve, reject) => {
     let latest: ConcordUploadTargets | undefined;

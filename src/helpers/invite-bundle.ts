@@ -9,8 +9,7 @@ import { base64urlnopad } from "@scure/base";
 import { getCachedValue, getOrComputeCachedValue } from "applesauce-core/helpers/cache";
 import { decodePointer, getAddressPointerForEvent, naddrEncode } from "applesauce-core/helpers/pointers";
 import { type AddressPointer, type KnownEvent, type NostrEvent, notifyEventUpdate } from "applesauce-core/helpers";
-import { isSafeRelayURL } from "applesauce-core/helpers/relays";
-import { defaultNetworkPolicy, type NetworkPolicy } from "./network-policy.ts";
+import { isRelayURLShape } from "./network-policy.ts";
 import { isHexKey } from "applesauce-core/helpers/string";
 import { communityId, inviteBundleKey } from "./crypto.ts";
 import type { BlobPointer, HeldKeyEntry, InviteBundle, JoinMaterial } from "../types.ts";
@@ -70,45 +69,16 @@ export function encodeFragment(token: Uint8Array, relays: string[]): string {
   return base64urlnopad.encode(new Uint8Array(bytes));
 }
 
-/** A well-formed `ws://` or `wss://` relay URL, regardless of host. */
-function isRelayURLShape(entry: unknown): entry is string {
-  return typeof entry === "string" && isSafeRelayURL(entry) &&
-    (entry.startsWith("wss://") || entry.startsWith("ws://"));
-}
-
-/**
- * Whether a relay URL from untrusted input (an invite link or bundle, community metadata) may be dialed: a well-formed
- * `ws://` or `wss://` URL whose host `policy` allows. The scheme is the community's choice; the default policy refuses
- * loopback, `.local` and private or reserved addresses so a link cannot point this client at the user's own machine
- * or network. Trusted app configuration and `extraRelays` bypass this gate.
- *
- * @param entry The candidate relay URL.
- * @param policy The host policy; defaults to {@link defaultNetworkPolicy}.
- */
-export function isSafeInviteRelayURL(entry: unknown, policy: NetworkPolicy = defaultNetworkPolicy): entry is string {
-  if (!isRelayURLShape(entry)) return false;
-  try {
-    return policy(new URL(entry), "relay");
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Decode a link fragment back into its unlock token and bootstrap relays — the
  * inverse of {@link encodeFragment}. This is attacker-supplied input: the
  * version must match exactly (INVITE-05/D-12), the token must be exactly 16
- * bytes (IN-02), and every decoded relay is filtered through
- * {@link isSafeInviteRelayURL} with `policy` (CR-01). Throws on a fragment
- * that cannot be decoded at all.
- *
- * @param fragment The link fragment.
- * @param policy The host policy for bootstrap relays; defaults to {@link defaultNetworkPolicy}.
+ * bytes (IN-02), and every decoded relay is filtered to a well-formed `ws://`
+ * or `wss://` URL (CR-01). Hosts are not checked here: pass the relays through
+ * `filterRelays` with your network policy before dialing them. Throws on a
+ * fragment that cannot be decoded at all.
  */
-export function decodeFragment(
-  fragment: string,
-  policy: NetworkPolicy = defaultNetworkPolicy,
-): { token: Uint8Array; relays: string[] } {
+export function decodeFragment(fragment: string): { token: Uint8Array; relays: string[] } {
   const bytes = base64urlnopad.decode(fragment);
   let i = 0;
   const version = bytes[i++];
@@ -150,7 +120,7 @@ export function decodeFragment(
   if (token.length !== 16) throw new Error("invite fragment truncated: expected a 16-byte unlock token");
   // CORD-05 §3: the token ends the fragment; refuse bytes left after it.
   if (i + 16 !== bytes.length) throw new Error("invite fragment carries bytes after its unlock token");
-  // CR-01: filter through the single isSafeInviteRelayURL predicate — not just
+  // CR-01: filter through the single relay-shape predicate — not just
   // truthiness — so the lead === 0xff branch (arbitrary decoded string), the
   // lead === 0x00 host-reassembly branch, and the dictionary branch's miss-
   // yields-empty-string case are all covered by one gate before this array
@@ -158,7 +128,7 @@ export function decodeFragment(
   // than skipping entries during the decode loop above) is deliberate: the byte
   // cursor `i` must keep advancing exactly as it does today for every branch,
   // which is what keeps the trailing 16-byte token slice correctly positioned.
-  return { token, relays: relays.filter((relay) => isSafeInviteRelayURL(relay, policy)) };
+  return { token, relays: relays.filter(isRelayURLShape) };
 }
 
 /** An invite link taken apart: the public naddr half, plus the fragment half
@@ -168,17 +138,14 @@ export interface ParsedInvite {
   linkSigner: string;
   /** The 16-byte unlock token the bundle decrypt key derives from. */
   token: Uint8Array;
-  /** Relays to reach for the bundle event, already filtered to safe `ws://` or
-   *  `wss://` URLs by {@link decodeFragment}. */
+  /** Relays to reach for the bundle event, already filtered to well-formed
+   *  `ws://` or `wss://` URLs by {@link decodeFragment}; hosts are unchecked. */
   bootstrapRelays: string[];
 }
 
 /** Split a `$BASE/invite/<naddr>#<fragment>` link into its {@link ParsedInvite}
- *  halves. Throws when the fragment or the naddr is absent or unreadable.
- *
- *  @param url The invite link.
- *  @param policy The host policy for bootstrap relays; defaults to {@link defaultNetworkPolicy}. */
-export function parseInviteLink(url: string, policy: NetworkPolicy = defaultNetworkPolicy): ParsedInvite {
+ *  halves. Throws when the fragment or the naddr is absent or unreadable. */
+export function parseInviteLink(url: string): ParsedInvite {
   const trimmed = url.trim();
   const hashIndex = trimmed.indexOf("#");
   if (hashIndex < 0) throw new Error("invite link missing fragment");
@@ -196,7 +163,7 @@ export function parseInviteLink(url: string, policy: NetworkPolicy = defaultNetw
   if (decoded.type !== "naddr" || decoded.data.kind !== INVITE_BUNDLE_KIND || decoded.data.identifier !== "") {
     throw new Error("invalid invite naddr");
   }
-  const { token, relays } = decodeFragment(fragment, policy);
+  const { token, relays } = decodeFragment(fragment);
   return { linkSigner: decoded.data.pubkey, token, bootstrapRelays: relays };
 }
 
@@ -598,11 +565,7 @@ type FieldOutcome = { outcome: "value"; value: unknown } | { outcome: "omit" } |
  *  around this. The `default` branch is load-bearing (D-17): a rule kind with
  *  no case here fails `deno check` via the `never` assignment, so a new kind can never
  *  silently validate as a no-op pass-through. */
-function checkKind(
-  rule: BundleFieldRule,
-  raw: unknown,
-  policy: NetworkPolicy,
-): { valid: true; value: unknown } | { valid: false } {
+function checkKind(rule: BundleFieldRule, raw: unknown): { valid: true; value: unknown } | { valid: false } {
   switch (rule.kind) {
     case "hex-key":
       return typeof raw === "string" && (rule.canonical ? /^[0-9a-f]{64}$/.test(raw) : isHexKey(raw))
@@ -619,8 +582,8 @@ function checkKind(
         : { valid: false };
     case "relay-list": {
       // Keep the first `countCap` DISTINCT usable entries (CORD-02 §6,
-      // CORD-05 §1), filtering each through isSafeInviteRelayURL (with the
-      // caller's host policy) plus the per-URL length cap. Always "valid" once the shape is an array — a
+      // CORD-05 §1), filtering each to a well-formed ws/wss URL plus the
+      // per-URL length cap; hosts are checked where the client dials them. Always "valid" once the shape is an array — a
       // bundle whose relays are entirely junk still validates (falls back to
       // the joining client's own default relays). Entries are filtered, never
       // normalized, so this stays a shape validator (D-01). The walk stops at
@@ -629,7 +592,7 @@ function checkKind(
       const kept: string[] = [];
       for (const entry of raw) {
         if (kept.length >= rule.countCap) break;
-        if (!isSafeInviteRelayURL(entry, policy) || entry.length > rule.urlMax || kept.includes(entry)) continue;
+        if (!isRelayURLShape(entry) || entry.length > rule.urlMax || kept.includes(entry)) continue;
         kept.push(entry);
       }
       return { valid: true, value: kept };
@@ -688,7 +651,7 @@ function checkKind(
 /** Applies one field's full rule (kind check + `onInvalid`/`onAbsent`
  *  dispositions) to a raw value, producing what {@link rebuildByRules} does
  *  with it — write the value, omit the key, or reject the containing object. */
-function applyFieldRule(rule: BundleFieldRule, raw: unknown, policy: NetworkPolicy): FieldOutcome {
+function applyFieldRule(rule: BundleFieldRule, raw: unknown): FieldOutcome {
   if (raw === undefined) {
     switch (rule.onAbsent) {
       case "reject":
@@ -701,7 +664,7 @@ function applyFieldRule(rule: BundleFieldRule, raw: unknown, policy: NetworkPoli
         return { outcome: "value", value: [] };
     }
   }
-  const checked = checkKind(rule, raw, policy);
+  const checked = checkKind(rule, raw);
   if (checked.valid) return { outcome: "value", value: checked.value };
   return rule.onInvalid === "reject" ? { outcome: "reject" } : { outcome: "omit" };
 }
@@ -710,22 +673,14 @@ function applyFieldRule(rule: BundleFieldRule, raw: unknown, policy: NetworkPoli
  * Rebuild only rule-named keys, or return `undefined` on a rejecting rule.
  * Omit absent fields rather than assigning `undefined`, which changes model
  * cache hashes. Keep the exhaustive parameter type; widen only for local iteration.
- *
- * @param rules The exhaustive field rule table.
- * @param value The untrusted object.
- * @param policy The host policy for relay-list fields; defaults to {@link defaultNetworkPolicy}.
  */
-export function rebuildByRules<T>(
-  rules: ExhaustiveBundleRules<T>,
-  value: unknown,
-  policy: NetworkPolicy = defaultNetworkPolicy,
-): T | undefined {
+export function rebuildByRules<T>(rules: ExhaustiveBundleRules<T>, value: unknown): T | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   const src = value as Record<string, unknown>;
   const table = rules as Record<string, BundleFieldRule>;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(table)) {
-    const result = applyFieldRule(table[key]!, src[key], policy);
+    const result = applyFieldRule(table[key]!, src[key]);
     if (result.outcome === "reject") return undefined;
     if (result.outcome === "value") out[key] = result.value;
     // "omit": write nothing — never `out[key] = undefined`.
@@ -736,17 +691,13 @@ export function rebuildByRules<T>(
 /**
  * Bound untrusted bundle fields through {@link INVITE_BUNDLE_FIELD_RULES}
  * and verify `community_id == sha256(owner || salt)` (CORD-05 §1).
- * Returns a rebuilt bundle, or `undefined` if unusable.
- *
- * @param bundle The untrusted bundle.
- * @param policy The host policy for the bundle's relays; defaults to {@link defaultNetworkPolicy}.
+ * Returns a rebuilt bundle, or `undefined` if unusable. Relays are kept when
+ * well-formed `ws://` or `wss://` URLs; hosts are checked where the client
+ * dials them (`filterRelays`).
  */
-export function validateInviteBundle(
-  bundle: InviteBundle | undefined,
-  policy: NetworkPolicy = defaultNetworkPolicy,
-): InviteBundle | undefined {
+export function validateInviteBundle(bundle: InviteBundle | undefined): InviteBundle | undefined {
   if (!bundle || typeof bundle !== "object") return undefined;
-  const rebuilt = rebuildByRules<InviteBundle>(INVITE_BUNDLE_FIELD_RULES, bundle, policy);
+  const rebuilt = rebuildByRules<InviteBundle>(INVITE_BUNDLE_FIELD_RULES, bundle);
   if (!rebuilt) return undefined;
   // Owner proof: community_id == sha256(owner || salt) (CORD-02). Both
   // operands are already known to be exactly-64-char hex (the `hex-key` rule

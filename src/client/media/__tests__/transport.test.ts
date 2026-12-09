@@ -165,6 +165,10 @@ describe("fetch media transport schemes", () => {
       networkPolicy: (url, use) => use === "media" && url.hostname === "192.168.1.20",
     });
     const options = { signal: new AbortController().signal, maxBytes: 100 };
+    await expect(
+      createFetchMediaTransport({ allowedOrigins: ["https://blossom.example"] })("http://10.0.0.1/x", options),
+    )
+      .rejects.toMatchObject({ name: "ConcordMediaRefused" });
     expect(await transport("http://192.168.1.20/blob", options)).toEqual(new Uint8Array([3]));
     expect(fetched).toEqual(["http://192.168.1.20/blob"]);
   });

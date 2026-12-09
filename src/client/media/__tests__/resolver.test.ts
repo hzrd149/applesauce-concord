@@ -206,6 +206,16 @@ describe("media resolver", () => {
     oversizedCache.dispose();
   });
 
+  it("reports a network-policy refusal as its own reason", async () => {
+    const resolver = new ConcordMediaResolver({
+      communityId: "c",
+      factory: factory(),
+      transport: () => Promise.reject(Object.assign(new Error("refused"), { name: "ConcordMediaRefused" })),
+    });
+    expect(await resolver.load(partition, descriptor)).toEqual({ status: "unavailable", reason: "refused" });
+    resolver.dispose();
+  });
+
   it("does not retry network failures and allows a subsequent explicit retry", async () => {
     const { ciphertext } = await fixture();
     let calls = 0;

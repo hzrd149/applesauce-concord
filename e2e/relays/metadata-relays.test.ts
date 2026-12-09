@@ -27,6 +27,7 @@ import { deriveChannelKeys } from "@/helpers/keys.ts";
 import { createCommunity } from "@/helpers/community.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import type { JoinMaterial } from "@/types.ts";
+import { defaultNetworkPolicy, type NetworkPolicy } from "@/helpers/network-policy.ts";
 import { settle, waitFor } from "@/client/__tests__/settle.ts";
 import { channelRumors, liveFixture, signedPlaneFixture } from "../fixtures/envelopes.ts";
 
@@ -90,7 +91,7 @@ function network(liveDelivery = true) {
   return { pool: pool as unknown as RelayPool, subscriptions, database, rejected };
 }
 
-async function fixture(liveDelivery = true) {
+async function fixture(liveDelivery = true, networkPolicy?: NetworkPolicy) {
   const net = network(liveDelivery);
   const signer = new PrivateKeySigner(generateSecretKey());
   const pubkey = await signer.getPublicKey();
@@ -109,6 +110,7 @@ async function fixture(liveDelivery = true) {
       eventStore: store,
       storage: memoryStorage(),
       relays: [OLD],
+      networkPolicy,
       onMaterialChange: (material) => {
         saved.push(structuredClone(material));
       },
@@ -139,6 +141,29 @@ async function fixture(liveDelivery = true) {
 }
 
 describe("metadata relay migration", () => {
+  it("adopts a LAN metadata relay only when the community's network policy allows it", async () => {
+    const lan = "ws://192.168.1.20:7777/";
+    const refused = await fixture();
+    try {
+      await refused.owner.admin.editMetadata({ relays: [lan] });
+      await settle();
+      expect(refused.owner.material.relays).toEqual([OLD]);
+    } finally {
+      refused.dispose();
+    }
+    const allowed = await fixture(
+      true,
+      (url, use) => url.hostname === "192.168.1.20" || defaultNetworkPolicy(url, use),
+    );
+    try {
+      await allowed.owner.admin.editMetadata({ relays: [lan] });
+      await settle();
+      expect(allowed.owner.material.relays).toEqual([lan]);
+    } finally {
+      allowed.dispose();
+    }
+  });
+
   it("keeps only the latest snapshot across repeated migrations and a refounding", async () => {
     // Isolate the explicit refounding workflow from independently observing its own rekey.
     const f = await fixture(false);

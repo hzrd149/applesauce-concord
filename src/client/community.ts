@@ -411,12 +411,18 @@ export class ConcordCommunity {
     return this.projections.mediaServers$;
   }
   /** Where uploads for this community go, live: its {@link mediaServers$}, else the user's own kind 10063 server list
-   *  (loaded through the event store while observed). Its first value already reflects the community's servers or a
+   *  (loaded through the event store while observed), minus servers the network policy refuses; a community whose
+   *  servers are all refused counts as setting none. Its first value already reflects the community's servers or a
    *  list the store holds; only with neither does it start at `source: "none"` while the list loads. For an upload,
    *  take a snapshot with {@link resolveUploadTargets}, which waits briefly for that load. */
   get uploadTargets$(): Observable<ConcordUploadTargets> {
-    return this.uploadTargetsStream ??= uploadTargets$(this.mediaServers$, this.eventStore, this.pubkey)
-      .pipe(takeUntil(this.disposed$));
+    return this.uploadTargetsStream ??= uploadTargets$(
+      this.mediaServers$,
+      this.eventStore,
+      this.pubkey,
+      true,
+      this.networkPolicy,
+    ).pipe(takeUntil(this.disposed$));
   }
   private uploadTargetsStream?: Observable<ConcordUploadTargets>;
   /**
@@ -434,6 +440,7 @@ export class ConcordCommunity {
       pubkey: this.pubkey,
       signal: options.signal,
       until: this.disposed$,
+      networkPolicy: this.networkPolicy,
     });
   }
   /** The community's live (non-deleted) channels in sidebar order (CORD-03 §2), enriched with the client-local
@@ -634,6 +641,7 @@ export class ConcordCommunity {
   private readonly userOnAuthRequired?: RelayAuthHandler;
   private readonly eventStore: EventStore;
   private readonly uploader?: ConcordCommunityOptions["uploader"];
+  private readonly networkPolicy!: NetworkPolicy;
   /** Persistence for channel composer drafts, read by channel handles. */
   readonly draftStore?: ConcordDraftStore;
   private readonly defaultRelays: string[];
@@ -814,6 +822,7 @@ export class ConcordCommunity {
       );
       this.channelSync.holdDispatch();
       this.uploader = environment.uploader;
+      this.networkPolicy = environment.networkPolicy;
       this.draftStore = environment.draftStore;
       this.defaultRelays = environment.defaultRelays;
       this.storage = environment.storage;

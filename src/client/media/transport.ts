@@ -1,9 +1,15 @@
 import type { ConcordMediaTransport } from "./types.ts";
-import { defaultNetworkPolicy, type NetworkPolicy } from "../../helpers/network-policy.ts";
+import { allowsURL, defaultNetworkPolicy, type NetworkPolicy } from "../../helpers/network-policy.ts";
 
 function failure(tooLarge = false): Error {
   const error = new Error(tooLarge ? "Media byte limit exceeded" : "Media download failed");
   error.name = tooLarge ? "ConcordMediaTooLarge" : "ConcordMediaDownloadFailed";
+  return error;
+}
+
+function refused(): Error {
+  const error = new Error("Media host refused by network policy");
+  error.name = "ConcordMediaRefused";
   return error;
 }
 
@@ -15,13 +21,7 @@ function safeURL(value: string, policy: NetworkPolicy): URL {
     throw failure();
   }
   if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) throw failure();
-  let allowed = false;
-  try {
-    allowed = policy(url, "media");
-  } catch {
-    allowed = false;
-  }
-  if (!allowed) throw failure();
+  if (!allowsURL(policy, url, "media")) throw refused();
   return url;
 }
 

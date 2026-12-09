@@ -304,3 +304,46 @@ describe("ConcordInviteManager.save", () => {
     }
   });
 });
+
+describe("ConcordInviteManager.revoke", () => {
+  it("revokes a link's bundle on its own LAN bootstrap relay, which the user's own links never filter", async () => {
+    const signer = new PrivateKeySigner();
+    const pubkey = await signer.getPublicKey();
+    const store = new EventStore();
+    const net = fakeRelayPool();
+    const targets: string[][] = [];
+    const publish = net.pool.publish.bind(net.pool);
+    net.pool.publish = ((relays: string[], ...rest: unknown[]) => {
+      targets.push([...relays]);
+      return (publish as (...args: unknown[]) => unknown)(relays, ...rest);
+    }) as typeof net.pool.publish;
+    const manager = new ConcordInviteManager({
+      signer,
+      eventStore: store,
+      pool: net.pool,
+      relays: ["wss://fake"],
+      getCommunity: () => undefined,
+    });
+    try {
+      await manager.start(castUser(pubkey, store));
+      const lan = "ws://192.168.1.20:7777";
+      const linkSk = generateSecretKey();
+      const token = newInviteToken();
+      const minted: ConcordInviteLink = {
+        ...link(),
+        token: bytesToHex(token),
+        signerSk: bytesToHex(linkSk),
+        signerPubkey: getPublicKey(linkSk),
+        url: buildInviteLink("https://app.example", getPublicKey(linkSk), token, [lan]),
+      };
+      await manager.record(minted);
+      targets.length = 0;
+      const revoked = await manager.revoke(minted.token);
+      expect(revoked.revoked).toBe(true);
+      expect(targets[0]).toContain(lan);
+    } finally {
+      manager.dispose();
+      store.dispose();
+    }
+  });
+});

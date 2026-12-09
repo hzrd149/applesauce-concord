@@ -211,6 +211,7 @@ export class ConcordMediaResolver {
           }
           // Built-in transport errors expose only these fixed, value-free names.
           if (error instanceof Error && error.name === "ConcordMediaTooLarge") throw unavailable("too-large");
+          if (error instanceof Error && error.name === "ConcordMediaRefused") throw unavailable("refused");
           throw unavailable("download-failed");
         }
         const plaintext = await decode(bytes);

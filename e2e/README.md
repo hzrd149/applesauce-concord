@@ -24,7 +24,7 @@ Run them all with `deno task test:e2e`, one area with `deno task test e2e/<area>
 - `community-list/` — the Community List: offline writes and retries, restart and repack recovery, mirror hydration,
   memberships, and model-based interleaving tests (`sync.model.test.ts`).
 - `expiration/` — envelope expiry, purge timers and scheduled purges (CORD-08).
-- `invites/` — direct invites and re-invites across epochs.
+- `invites/` — direct invites, re-invites across epochs and the network policy on joins.
 - `protocol/` — wire-level round trips: a full gift-wrap genesis-to-tamper walk and document conformance through the
   client.
 - `publishing/` — guarded publication: local admission versus relay acceptance, caller cancellation and committed

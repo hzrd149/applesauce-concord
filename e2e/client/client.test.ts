@@ -2444,8 +2444,8 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
 
       // Non-vacuity: pre-fix, joinFromBundle's fallback branch filtered
       // `fallbackRelays` (here, the client's own configured `relays` option)
-      // through `isSafeInviteRelayURL` — a LAN `ws://` host is neither loopback
-      // nor `wss://`, so it would have been silently dropped, publishing
+      // through the untrusted-relay predicate (now `filterRelays`), which drops
+      // a LAN host by default, so it would have been silently dropped, publishing
       // `material.relays: []`.
       const community = await client.joinByBundle(bundle);
       expect(community.material.relays).toEqual([lanRelay]);

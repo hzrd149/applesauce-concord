@@ -6,7 +6,6 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
-import { defaultNetworkPolicy, type NetworkPolicy } from "@/helpers/network-policy.ts";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import type { NostrEvent } from "applesauce-core/helpers";
 
@@ -24,7 +23,6 @@ import {
   inviteBundleExpiryFromSeconds,
   isInviteBundleExpired,
   isInviteBundleRevoked,
-  isSafeInviteRelayURL,
   RELAY_DICTIONARY,
   STOCK_RELAYS,
   validateInviteBundle,
@@ -48,21 +46,11 @@ const validOwnerFields = {
 } satisfies Partial<InviteBundle>;
 
 describe("validateInviteBundle (INVITE-02/D-10)", () => {
-  it("regression pin: keeps ws:// and .onion relays and drops loopback ws:// ones", () => {
+  it("keeps well-formed ws:// and wss:// relays on any host, leaving host checks to the client's network policy", () => {
     const onion = "ws://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
-    const bundle = {
-      ...validOwnerFields,
-      channels: [],
-      relays: ["ws://relay.lan.example:7777", onion, "ws://127.0.0.1:7777", "ws://localhost.:7777"],
-    } as InviteBundle;
-    expect(validateInviteBundle(bundle)?.relays).toEqual(["ws://relay.lan.example:7777", onion]);
-  });
-
-  it("drops private-address relays by default and keeps them under an app policy", () => {
-    const relays = ["ws://192.168.1.20:7777", "wss://192.168.1.20", "wss://relay.example.com"];
+    const relays = ["ws://relay.lan.example:7777", onion, "ws://127.0.0.1:7777", "wss://192.168.1.20"];
     const bundle = { ...validOwnerFields, channels: [], relays } as InviteBundle;
-    expect(validateInviteBundle(bundle)?.relays).toEqual(["wss://relay.example.com"]);
-    expect(validateInviteBundle(bundle, LAN_POLICY)?.relays).toEqual(relays);
+    expect(validateInviteBundle(bundle)?.relays).toEqual(relays);
   });
 
   it("still validates a well-formed bundle with array channels/relays (regression)", () => {
@@ -119,19 +107,16 @@ describe("validateInviteBundle (INVITE-02/D-10)", () => {
     expect(result?.relays).toEqual(relays);
   });
 
-  // Gap closure (WR-02, 12.3-13): the plaintext-loopback carve-out is REMOVED
-  // outright — after 12.3-12 relocated the relay gate off the app's own
-  // configured relays, every isSafeInviteRelayURL call site is
-  // attacker-controlled, so the carve-out only granted a remote invite the
-  // ability to plant a loopback endpoint the client would then dial.
-  it("drops a loopback ws:// entry but keeps a remote one, as Armada links may carry (WR-02)", () => {
+  // WR-02: a loopback entry is shape-valid here; the client drops it with its
+  // network policy (filterRelays) before dialing, so the bundle keeps it.
+  it("keeps a loopback ws:// entry beside remote ones for the client's network policy to judge (WR-02)", () => {
     const bundle = {
       ...validOwnerFields,
       channels: [],
       relays: ["ws://lan.example.com", "ws://localhost:4869", "wss://legit.example.com"],
     } as InviteBundle;
     const result = validateInviteBundle(bundle);
-    expect(result?.relays).toEqual(["ws://lan.example.com", "wss://legit.example.com"]);
+    expect(result?.relays).toEqual(["ws://lan.example.com", "ws://localhost:4869", "wss://legit.example.com"]);
     // Non-vacuity: pre-fix (12.3-11/12.3-12), a loopback ws:// entry survived
     // this filter via the (now-removed) LOOPBACK_PLAINTEXT_WS carve-out. An
     // app's own local cache relay is unaffected by this removal: it travels as
@@ -332,9 +317,9 @@ describe("validateInviteBundle cardinality and text bounds (12.3-12)", () => {
     expect(result?.relays).toEqual([
       "wss://a.example.com",
       "wss://b.example.com",
+      "ws://localhost:1",
       "wss://c.example.com",
       "wss://d.example.com",
-      "wss://e.example.com",
     ]);
   });
 
@@ -515,58 +500,6 @@ describe("validateInviteBundle exhaustive rule tables (D-17/CR-01, 12.3-13)", ()
 
 const ONION = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
 
-const LAN_POLICY: NetworkPolicy = (url, use) => url.hostname === "192.168.1.20" || defaultNetworkPolicy(url, use);
-
-describe("isSafeInviteRelayURL", () => {
-  it("regression pin: accepts ws:// wherever it accepts wss:// on public and .onion hosts", () => {
-    for (const host of ["relay.example.com", "8.8.8.8:4869", ONION, `${ONION}:8080/nostr`]) {
-      expect(isSafeInviteRelayURL(`wss://${host}`)).toBe(true);
-      expect(isSafeInviteRelayURL(`ws://${host}`)).toBe(true);
-    }
-  });
-
-  it("refuses loopback, .local and private hosts for both schemes by default", () => {
-    const hosts = [
-      "localhost:4869",
-      "localhost.:4869",
-      "127.0.0.1:4869",
-      "foo.localhost",
-      "relay.local",
-      "10.0.0.1",
-      "192.168.1.20:4869",
-      "172.16.0.1",
-    ];
-    for (const scheme of ["ws", "wss"]) {
-      for (const host of hosts) expect(isSafeInviteRelayURL(`${scheme}://${host}`)).toBe(false);
-    }
-  });
-
-  it("lets an app policy allow its own LAN host for both schemes", () => {
-    expect(isSafeInviteRelayURL("ws://192.168.1.20:4869", LAN_POLICY)).toBe(true);
-    expect(isSafeInviteRelayURL("wss://192.168.1.20:4869", LAN_POLICY)).toBe(true);
-    expect(isSafeInviteRelayURL("ws://192.168.1.21:4869", LAN_POLICY)).toBe(false);
-  });
-
-  it("refuses non-WebSocket schemes even when the policy allows the host", () => {
-    for (
-      const url of [
-        "http://relay.example.com",
-        "https://relay.example.com",
-        "javascript:alert(1)",
-        "file:///etc/passwd",
-      ]
-    ) {
-      expect(isSafeInviteRelayURL(url, () => true)).toBe(false);
-    }
-  });
-
-  it("rejects a non-string entry and a non-URL string", () => {
-    expect(isSafeInviteRelayURL(42)).toBe(false);
-    expect(isSafeInviteRelayURL(null)).toBe(false);
-    expect(isSafeInviteRelayURL("not-a-url")).toBe(false);
-  });
-});
-
 describe("decodeFragment (INVITE-05/D-12)", () => {
   const TOKEN = new Uint8Array(16).fill(7);
   const RELAYS = ["wss://custom.example.org"];
@@ -596,11 +529,9 @@ describe("decodeFragment (INVITE-05/D-12)", () => {
     expect(decodeFragment(encodeFragment(TOKEN, relays)).relays).toEqual(relays);
   });
 
-  it("drops LAN bootstrap relays by default and keeps them under an app policy", () => {
+  it("keeps LAN bootstrap relays for the client's network policy to judge", () => {
     const relays = ["ws://192.168.1.20:4869", "wss://relay.example.com"];
-    const fragment = encodeFragment(TOKEN, relays);
-    expect(decodeFragment(fragment).relays).toEqual(["wss://relay.example.com"]);
-    expect(decodeFragment(fragment, LAN_POLICY).relays).toEqual(relays);
+    expect(decodeFragment(encodeFragment(TOKEN, relays)).relays).toEqual(relays);
   });
 
   it("decodes successfully at the encoder's own (current) version", () => {
@@ -638,10 +569,10 @@ describe("decodeFragment (INVITE-05/D-12)", () => {
     return base64urlnopad.encode(new Uint8Array(bytes));
   }
 
-  it("drops a hostile fragment entry carrying a plaintext-scheme loopback URL but keeps a remote ws:// relay (0xff lead, CR-01)", () => {
+  it("drops a hostile fragment entry carrying a non-WebSocket URL but keeps a remote ws:// relay (0xff lead, CR-01)", () => {
     const token = new Uint8Array(16).fill(9);
     const encoded = buildHostileFragment([
-      { kind: "raw", text: "ws://127.0.0.1:4869" },
+      { kind: "raw", text: "http://127.0.0.1:4869" },
       { kind: "raw", text: "ws://lan.example.com" },
     ], token);
     const decoded = decodeFragment(encoded);
@@ -666,7 +597,7 @@ describe("decodeFragment (INVITE-05/D-12)", () => {
       [
         { kind: "raw", text: "wss://legit.example.com" },
         { kind: "dict", id: 1 },
-        { kind: "raw", text: "ws://localhost" }, // dropped
+        { kind: "raw", text: "javascript:alert(1)" }, // dropped
       ],
       token,
     );

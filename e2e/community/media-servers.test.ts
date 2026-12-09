@@ -17,9 +17,10 @@ import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { COMMUNITY_MEDIA_SERVERS_KEY, type ConcordUploadTargets } from "@/helpers/media-servers.ts";
 import { signedPlaneFixture } from "../fixtures/envelopes.ts";
+import { defaultNetworkPolicy, type NetworkPolicy } from "@/helpers/network-policy.ts";
 
 /** An owner community over a fake pool whose uploader records every call's options. */
-async function setup(store: EventStore, signer: PrivateKeySigner) {
+async function setup(store: EventStore, signer: PrivateKeySigner, networkPolicy?: NetworkPolicy) {
   const pubkey = await signer.getPublicKey();
   const net = fakeRelayPool();
   const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Media", relays: ["wss://fake"] });
@@ -43,6 +44,7 @@ async function setup(store: EventStore, signer: PrivateKeySigner) {
     eventStore: store,
     relays: ["wss://fake"],
     uploader,
+    networkPolicy,
   });
   const seed: NostrEvent[] = [];
   for (const rumor of genesis.controlRumors) {
@@ -135,5 +137,46 @@ it("abandons the wait for the user's list when the send is aborted", async () =>
   } finally {
     community.dispose();
     store.dispose();
+  }
+});
+
+it("drops upload servers on local hosts unless the community's network policy allows them", async () => {
+  const local = "http://localhost:24242/";
+  for (const allow of [false, true]) {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    store.add(
+      await signer.signEvent({
+        kind: 10063,
+        created_at: 1,
+        content: "",
+        tags: [["server", "http://192.168.1.20:3000"], ["server", "https://mine.test"]],
+      }),
+    );
+    const policy: NetworkPolicy | undefined = allow
+      ? (url, use) => (use === "upload" && url.hostname === "localhost") || defaultNetworkPolicy(url, use)
+      : undefined;
+    const { community, uploads, channelId } = await setup(store, signer, policy);
+    try {
+      // The user's own LAN server is refused either way; only the public one is a target.
+      expect(await community.resolveUploadTargets()).toEqual({
+        servers: ["https://mine.test/"],
+        source: "user",
+        fallback: [],
+      });
+      await community.admin.setMediaServers([local]);
+      await firstValueFrom(community.mediaServers$.pipe(filter((servers) => servers.length > 0)));
+      // A community list whose servers are all refused counts as no community servers.
+      const expected = allow
+        ? { servers: [local], source: "community", fallback: ["https://mine.test/"] }
+        : { servers: ["https://mine.test/"], source: "user", fallback: [] };
+      expect(await community.resolveUploadTargets()).toEqual(expected);
+      expect(await firstValueFrom(community.uploadTargets$)).toEqual(expected);
+      await community.messaging.sendMessage(channelId, "x", undefined, [new Blob(["a"])]);
+      expect(uploads.at(-1)?.targets).toEqual(expected);
+    } finally {
+      community.dispose();
+      store.dispose();
+    }
   }
 });

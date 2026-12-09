@@ -63,11 +63,12 @@ The constructor does no network or storage I/O. Only `signer` is required.
 
 ### Local network addresses
 
-Relays from invite links, invite bundles and community metadata, and media URLs from messages, come from other people.
-By default the client refuses those that point at the local machine or a private network (`localhost`, `.local`,
-`127.x`, `10.x`, `172.16.x`, `192.168.x` and similar), whatever the scheme; `ws://`, `http://` and `.onion` hosts are
-otherwise accepted. Your own `relays` and `extraRelays` are never checked. To let a community on your LAN work, wrap the
-default:
+Some addresses come from other people: relays in invite links, invite bundles and community metadata; media URLs in
+messages and in community icons and banners; and upload servers from the community's or the user's server lists. By
+default the client refuses those on the local machine or a private network (`localhost`, `.local`, `.internal`,
+`.home.arpa`, `.lan`, `127.x`, `10.x`, `172.16.x`, `192.168.x`, private IPv6 and similar), whatever the scheme; `ws://`,
+`http://` and `.onion` hosts are otherwise accepted. Your own `relays` and `extraRelays`, and your own invite links, are
+never checked. To let a community on your LAN work, wrap the default:
 
 ```ts
 import { defaultNetworkPolicy, type NetworkPolicy } from "@applesauce/concord/client";
@@ -76,8 +77,11 @@ const networkPolicy: NetworkPolicy = (url, use) => url.hostname === "192.168.1.2
 const client = new ConcordClient({ signer, networkPolicy, mediaTransport });
 ```
 
-Pass the same function to `createFetchMediaTransport({ allowedOrigins, networkPolicy })`, which applies the default on
-its own too. A Direct Invite's bundle is checked with the default policy before your app sees it.
+`use` is `"relay"`, `"media"` or `"upload"`. Pass the same function to
+`createFetchMediaTransport({ allowedOrigins, networkPolicy })`, which applies the default on its own too. A refused
+media read reports the reason `"refused"`. The check looks only at the URL's literal host: a public name that resolves
+to a private address is not caught. IPv6 literal relays are refused before any policy runs, because applesauce's relay
+URL check does not accept them.
 
 ### Unlock the user's lists
 

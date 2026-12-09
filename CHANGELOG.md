@@ -26,13 +26,16 @@
 - The SQLite envelope database's `tablePrefix` option is removed: give each account and community its own database file,
   whose tables now have plain names such as `envelopes` and `rumors` (files with the default prefix are renamed in place
   on open, and files with a custom prefix are refused with an error naming it).
-- Relays from invite links, invite bundles and community metadata (`isSafeInviteRelayURL`, `decodeFragment`,
-  `parseInviteLink`, `validateInviteBundle`) are refused by default when they point at the local machine or a private
-  network, whatever the scheme: newly refused are `wss://` loopback hosts such as `wss://localhost`, `.local` hosts and
-  private or reserved IP literals for both `ws://` and `wss://`, and trailing-dot loopback spellings; pass a
-  `networkPolicy` to allow your own LAN hosts.
-- `ConcordClient` and `ConcordCommunity` now refuse media URLs on local or private hosts before calling the app's
-  `mediaTransport`, so a custom transport for LAN media also needs a `networkPolicy` that allows those hosts.
+- Relays from invite links, invite bundles and community metadata are refused by `joinByLink`, `joinByBundle` and
+  community relay adoption when they point at the local machine or a private network, whatever the scheme (including
+  `wss://localhost`, `.local`, `.internal`, `.lan` and private IP literals); pass a `networkPolicy` to allow your own
+  LAN hosts.
+- `isSafeInviteRelayURL` is removed, and `decodeFragment`, `parseInviteLink`, `validateInviteBundle` and
+  `rebuildByRules` now check only that relays are well-formed `ws://`/`wss://` URLs, so apps that dial relays from them
+  directly should pass them through `filterRelays`.
+- `ConcordClient` and `ConcordCommunity` now refuse media URLs (attachments, icons and banners) on local or private
+  hosts before calling the app's `mediaTransport`, reporting the new unavailable reason `"refused"`, and drop such
+  servers from upload targets, so LAN media and uploads need a `networkPolicy` that allows those hosts.
 
 ### Changed
 
@@ -67,10 +70,12 @@
 
 ### Added
 
-- `networkPolicy` option on `ConcordClient`, `ConcordCommunity` and `Media.createFetchMediaTransport`, an optional
-  policy argument on `isSafeInviteRelayURL`, `decodeFragment`, `parseInviteLink` and `validateInviteBundle`, and an
-  exported `defaultNetworkPolicy` (with `NetworkPolicy` and `NetworkUse` types) that apps wrap to allow local-network
-  relays and media servers.
+- `networkPolicy` option on `ConcordClient`, `ConcordCommunity` and `Media.createFetchMediaTransport`, with an exported
+  `defaultNetworkPolicy` (and `NetworkPolicy`/`NetworkUse` types) that apps wrap to allow local-network relays, media
+  and upload servers, and a `filterRelays(relays, policy)` helper for relays taken from invites.
+
+- The CLI's `concord config set allow-hosts <host…>` lets relays from invites and metadata, media downloads and upload
+  servers use the listed local or private hosts.
 
 - The CLI provides Linux and macOS binaries on tagged GitHub Releases and `concord update` for binary, Deno, npm and Bun
   installs.

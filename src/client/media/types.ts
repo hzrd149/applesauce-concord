@@ -15,6 +15,7 @@ export type ConcordMediaUnavailableReason =
   | "invalid-descriptor"
   | "transport-unavailable"
   | "download-failed"
+  | "refused"
   | "too-large"
   | "integrity-failed"
   | "aborted"

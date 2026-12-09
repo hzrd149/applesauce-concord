@@ -114,7 +114,7 @@ describe("environment network policy", () => {
     const environment = resolveCommunityEnvironment({ storage: memoryStorage(), mediaTransport: transport });
     try {
       for (const url of ["http://localhost/x", "https://192.168.1.20/x", "http://printer.local/x", "https://[::1]/x"]) {
-        await expect(environment.mediaTransport!(url, options)).rejects.toThrow("Media download failed");
+        await expect(environment.mediaTransport!(url, options)).rejects.toMatchObject({ name: "ConcordMediaRefused" });
       }
       expect(await environment.mediaTransport!("http://blossom.example/x", options)).toEqual(new Uint8Array([1]));
       expect(urls).toEqual(["http://blossom.example/x"]);

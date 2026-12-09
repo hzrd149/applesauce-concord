@@ -97,7 +97,7 @@ export * from "./imeta.ts";
 export * from "./invite-bundle.ts";
 export * from "./direct-invite.ts";
 export * from "./relays.ts";
-export * from "./network-policy.ts";
+export { defaultNetworkPolicy, filterRelays, type NetworkPolicy, type NetworkUse } from "./network-policy.ts";
 
 export * from "./expiration.ts";
 export * from "./pins.ts";

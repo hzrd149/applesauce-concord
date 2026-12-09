@@ -82,12 +82,11 @@ import {
   INVITE_BUNDLE_KIND,
   isInviteBundleExpired,
   isInviteBundleRevoked,
-  isSafeInviteRelayURL,
   isValidInviteBundle,
   parseInviteLink,
   validateInviteBundle,
 } from "../helpers/invite-bundle.ts";
-import type { NetworkPolicy } from "../helpers/network-policy.ts";
+import { filterRelays, type NetworkPolicy } from "../helpers/network-policy.ts";
 import type { ExtraRelaysOption } from "../helpers/relays.ts";
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import type { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
@@ -138,9 +137,10 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   mediaFactory?: ConcordMediaStoreFactory;
   /** Explicit media download boundary; omitted means cache-only reads. */
   mediaTransport?: ConcordMediaTransport;
-  /** Which hosts relay URLs from invites and community metadata, and media URLs from messages, may reach. Defaults
-   *  to `defaultNetworkPolicy` (from `/helpers`), which refuses local and private network addresses; wrap it to allow your own
-   *  LAN hosts. The app's own `relays` and `extraRelays` are trusted and never checked. */
+  /** Which hosts other people's addresses may reach: relays from invites and community metadata, media URLs from
+   *  messages and community icons and banners, and upload servers from community or user server lists. Defaults to
+   *  `defaultNetworkPolicy` (from `/helpers`), which refuses local and private network addresses; wrap it to allow
+   *  your own LAN hosts. The app's own `relays` and `extraRelays` are trusted and never checked. */
   networkPolicy?: NetworkPolicy;
   /** Persistence for channel composer drafts (`channel.draft()`), such as `Drafts.createIndexedDBDraftStore()`,
    *  `Drafts.createSQLiteDraftStore()` or `Drafts.createKeyValueDraftStore(localforage)`. Drafts are addressed by account, so one store
@@ -955,17 +955,13 @@ export class ConcordClient {
   async joinByLink(url: string): Promise<ConcordCommunity> {
     this.assertStarted();
     const lifecycle = this.listLifecycle; // the fetch below may span a stop() and start()
-    const parsed = parseInviteLink(url, this.environment.networkPolicy);
-    // WR-02/WR-03 (12.3-12): this is the defence-in-depth SECOND gate behind
-    // `decodeFragment`'s own terminal filter — `parsed.bootstrapRelays` is the
-    // one genuinely untrusted producer of a relay set on this path (an
-    // attacker-controlled invite link fragment), so the untrusted-relay
-    // predicate belongs here, not on the app's own configured relays below.
-    // Filtering down to nothing falls through to `this.environment.defaultRelays`, exactly
-    // like an absent bootstrap set does today.
-    const safeBootstrapRelays = parsed.bootstrapRelays.filter((relay) =>
-      isSafeInviteRelayURL(relay, this.environment.networkPolicy)
-    );
+    const parsed = parseInviteLink(url);
+    // WR-02/WR-03 (12.3-12): `parsed.bootstrapRelays` is the one genuinely
+    // untrusted producer of a relay set on this path (an attacker-controlled
+    // invite link fragment), so the network policy applies here, not on the
+    // app's own configured relays below. Filtering down to nothing falls through
+    // to `this.environment.defaultRelays`, exactly like an absent bootstrap set.
+    const safeBootstrapRelays = filterRelays(parsed.bootstrapRelays, this.environment.networkPolicy);
     const relays = safeBootstrapRelays.length ? safeBootstrapRelays : this.environment.defaultRelays;
     // D-05 (second leak surface in this file, mirroring plan 04's createInvite protocol/
     // transport split): `relays` above stays the unmerged bootstrap-or-default selection and
@@ -1022,7 +1018,7 @@ export class ConcordClient {
     if (!winner || isInviteBundleRevoked(winner)) throw new Error("invite bundle not found or revoked");
 
     // Bound and self-certify the attacker-crafted bundle (CORD-05 §1).
-    const bundle = validateInviteBundle(getInviteBundle(winner, parsed.token), this.environment.networkPolicy);
+    const bundle = validateInviteBundle(getInviteBundle(winner, parsed.token));
     if (!bundle) throw new Error("invite failed owner verification");
 
     return this.joinFromBundle(bundle, relays, lifecycle);
@@ -1036,7 +1032,7 @@ export class ConcordClient {
    */
   async joinByBundle(bundle: InviteBundle): Promise<ConcordCommunity> {
     this.assertStarted();
-    const validated = validateInviteBundle(bundle, this.environment.networkPolicy);
+    const validated = validateInviteBundle(bundle);
     if (!validated) throw new Error("invite failed validation");
     return this.joinFromBundle(validated, this.environment.defaultRelays, this.listLifecycle);
   }
@@ -1054,6 +1050,7 @@ export class ConcordClient {
     this.renewListRead();
     this.log("join requested community=%s", bundle.community_id.slice(0, 8));
     if (isInviteBundleExpired(bundle, unixNow())) throw new Error("invite expired");
+    const bundleRelays = filterRelays(bundle.relays, this.environment.networkPolicy);
 
     const material: JoinMaterial = {
       community_id: bundle.community_id,
@@ -1063,10 +1060,9 @@ export class ConcordClient {
       ...("control_pk" in bundle ? { control_pk: bundle.control_pk } : {}),
       root_epoch: bundle.root_epoch,
       channels: bundle.channels ?? [],
-      // Fallbacks are trusted app relays or already-filtered bootstrap relays;
-      // do not apply the untrusted gate to configured LAN/VPN ws:// endpoints.
-      // Copy either branch so communities cannot share a mutable relay array.
-      relays: bundle.relays.length ? [...bundle.relays] : [...fallbackRelays],
+      // The bundle's relays are untrusted, so the network policy applies; fallbacks are trusted app relays or
+      // already-filtered bootstrap relays, never gated. Copy either branch so communities share no mutable array.
+      relays: bundleRelays.length ? bundleRelays : [...fallbackRelays],
       name: bundle.name,
       // Canonicalize to [] (invite bundles omit held_roots) so this join material
       // is byte-identical to what the engine's `buildChain` settles on — otherwise

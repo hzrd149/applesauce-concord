@@ -9,7 +9,7 @@ import { STOCK_RELAYS } from "../../helpers/invite-bundle.ts";
 import type { JoinMaterial } from "../../types.ts";
 import type { ConcordUploader } from "../media/uploader.ts";
 import type { ConcordMediaTransport } from "../media/types.ts";
-import { defaultNetworkPolicy, type NetworkPolicy } from "../../helpers/network-policy.ts";
+import { allowsURL, defaultNetworkPolicy, type NetworkPolicy } from "../../helpers/network-policy.ts";
 import type { ConcordDraftStore } from "../storage/drafts/types.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "../storage/envelopes/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
@@ -85,18 +85,12 @@ export interface OwnedCommunityEnvironment extends CommunityEnvironment {
   dispose(): void;
 }
 
-/** Refuse media URLs the policy refuses before the app's transport sees them, with the transport's own error. */
+/** Refuse media URLs the policy refuses before the app's transport sees them; reads report them as `"refused"`. */
 function guardMediaTransport(transport: ConcordMediaTransport, policy: NetworkPolicy): ConcordMediaTransport {
   return (url, options) => {
-    let allowed = false;
-    try {
-      allowed = policy(new URL(url), "media");
-    } catch {
-      allowed = false;
-    }
-    if (allowed) return transport(url, options);
-    const error = new Error("Media download failed");
-    error.name = "ConcordMediaDownloadFailed";
+    if (allowsURL(policy, url, "media")) return transport(url, options);
+    const error = new Error("Media host refused by network policy");
+    error.name = "ConcordMediaRefused";
     return Promise.reject(error);
   };
 }
