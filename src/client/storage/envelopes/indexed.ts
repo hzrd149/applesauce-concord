@@ -79,7 +79,7 @@ export async function* envelopeRange(
 }
 
 /** The index-key prefix and secondary index walked for a rumor range. */
-function rumorIndex(range: RumorRange): [index: string, prefix: Key] {
+export function rumorIndex(range: RumorRange): [index: string, prefix: Key] {
   const p = range.partition;
   if (range.order === "author") return ["author", [p]];
   if (range.order === "tag") return ["tags", [p, range.groupTag!]];

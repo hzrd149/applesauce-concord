@@ -286,6 +286,10 @@ storage reconciles their visibility.
 Small exact-ID rumor and envelope queries use bounded primary-key reads, so resolving a few known messages does not scan
 unrelated history.
 
+Use `count(filters, scope)` to count distinct stored rumors in a single local snapshot. SQLite computes the count in
+SQL. IndexedDB counts an index range directly when possible; compound filters can still take time proportional to the
+candidate range, but do not collect the matching IDs or messages in application memory.
+
 Channel timelines ignore writes known to affect only other channels, even when they share a public-history partition.
 Relay-observation updates do not reload timelines or replay covered membership activity; visibility changes still
 refresh the affected projections.

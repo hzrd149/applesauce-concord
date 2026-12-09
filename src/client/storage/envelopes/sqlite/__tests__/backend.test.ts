@@ -103,6 +103,8 @@ it("SQLite envelope backend pages native tag seeks in bounded batches and remove
       expect(await tx.countRumors(range)).toBe(138);
       // A scoped count joins envelopes in SQL; these rumors have none.
       expect(await tx.countRumors({ ...range, scope: { channelId: "chat" } })).toBe(0);
+      const union = [{ authors: ["abc"], limit: 2 }, { ids: ["0139", "0001", "0099"] }];
+      expect(await tx.countFilteredRumors!({ partition: "test", order: "nip01" }, union)).toBe(3);
     });
     expect(payloadReads).toBe(readsBeforeCount);
   } finally {

@@ -4,6 +4,7 @@
  * and parsed only for rows a range returns.
  * @module
  */
+import type { Filter } from "applesauce-core/helpers/filter";
 import type { ConcordSQLiteValue } from "../../drafts/sqlite/store.ts";
 import type { EnvelopeRange, EnvelopeRow, Key, RangeEntry, RumorRange, RumorRow, RumorScope } from "../backend.ts";
 import type { StoredEnvelope } from "../database.ts";
@@ -177,10 +178,11 @@ async function* walk<T>(
 
 /** `EXISTS` clause and parameters matching an envelope in a scope by its source keys. */
 function sourcesClause(alias: string, sources: readonly string[]): [string, ConcordSQLiteValue[]] {
+  const condition = sources.length === 1 ? "s.source = ?" : "s.source IN (SELECT value FROM json_each(?))";
   return [
     `EXISTS (SELECT 1 FROM envelope_sources s WHERE s.partition = ${alias}.partition AND s.wrap_id = ${alias}.id ` +
-    `AND s.source IN (${sources.map(() => "?").join(", ")}))`,
-    [...sources],
+    `AND ${condition})`,
+    [sources.length === 1 ? sources[0] : JSON.stringify(sources)],
   ];
 }
 
@@ -314,6 +316,48 @@ function rumorPlan(range: RumorRange): Plan {
     : [protocol ? `${d}.ms_order` : `${d}.created_order`, id];
   const from = byTag ? "rumor_tags t JOIN rumors r ON r.partition = t.partition AND r.id = t.rumor_id" : "rumors r";
   return { from, where, params, order };
+}
+
+/** Compile a single filter to matching IDs. Only limited branches need ordering before the union. */
+function filteredIds(range: RumorRange, filter: Filter): [string, ConcordSQLiteValue[]] {
+  const plan = rumorPlan({ ...range, since: filter.since, until: filter.until });
+  for (
+    const [column, values] of [["r.id", filter.ids], ["r.pubkey", filter.authors], ["r.kind", filter.kinds]] as const
+  ) {
+    if (values === undefined) continue;
+    plan.where.push(`${column} IN (SELECT value FROM json_each(?))`);
+    plan.params.push(JSON.stringify(values));
+  }
+
+  // Every group must have a witness. An &tag contributes one group per required value;
+  // a #tag contributes one group containing its remaining alternatives. Bind as JSON so
+  // valid wide filters don't exhaust SQLite's expression-depth or parameter limit.
+  const groups: [string, readonly string[]][] = [];
+  for (const [key, input] of Object.entries(filter)) {
+    if (key.length < 2 || (!key.startsWith("&") && !key.startsWith("#"))) continue;
+    const values = input as readonly string[] | undefined;
+    if (!values?.length) continue;
+    const name = key.slice(1);
+    if (key.startsWith("&")) {
+      for (const value of values) groups.push([name, [value]]);
+    } else if (key.startsWith("#")) {
+      const required = new Set(Reflect.get(filter, `&${name}`) as string[] | undefined);
+      const alternatives = values.filter((value) => !required.has(value));
+      if (alternatives.length) groups.push([name, alternatives]);
+    }
+  }
+  if (groups.length) {
+    plan.where.push(`NOT EXISTS (SELECT 1 FROM json_each(?) g WHERE NOT EXISTS (
+      SELECT 1 FROM rumor_tags t WHERE t.partition = r.partition AND t.rumor_id = r.id
+      AND t.name = json_extract(g.value, '$[0]') AND t.value IN (SELECT value FROM json_each(g.value, '$[1]'))))`);
+    plan.params.push(JSON.stringify(groups));
+  }
+  let sql = `SELECT r.id FROM ${plan.from} WHERE ${plan.where.join(" AND ")}`;
+  if (filter.limit !== undefined) {
+    sql = `SELECT id FROM (${sql} ORDER BY ${plan.order.join(", ")} LIMIT ?)`;
+    plan.params.push(filter.limit);
+  }
+  return [sql, plan.params];
 }
 
 /** Distinct `[name, value]` pairs of a rumor's tags. */
@@ -505,6 +549,16 @@ export class NativeTables {
       plan.params,
     );
     return integer(row?.total ?? 0);
+  }
+
+  async countFilteredRumors(range: RumorRange, filters: readonly Filter[]): Promise<number> {
+    const branches = filters.filter((f) => !f.search && f.limit !== 0).map((f) => filteredIds(range, f));
+    if (!branches.length) return 0;
+    const [row] = await this.run(
+      `SELECT COUNT(*) AS total FROM (${branches.map(([sql]) => sql).join(" UNION ")})`,
+      branches.flatMap(([, params]) => params),
+    );
+    return integer(row.total);
   }
 
   private async reread(

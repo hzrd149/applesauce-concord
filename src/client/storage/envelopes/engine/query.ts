@@ -36,6 +36,7 @@ import {
   binding,
   checkIds,
   collect,
+  coversFilter,
   cursor,
   filterList,
   matchesEnvelope,
@@ -307,14 +308,11 @@ export function envelopes(
   });
 }
 
-async function* matchingRumors(
-  tx: Transaction,
+function candidateRange(
   scope: EnvelopeScope,
   filters: ReturnType<typeof filterList>,
-  after?: Key,
-): AsyncGenerator<RangeEntry<RumorRow>> {
+): RumorRange {
   const active = filters.filter((filter) => filter.limit !== 0 && !filter.search);
-  if (!active.length) return;
   const p = scope.partition;
   const only = active.length === 1 ? active[0] : undefined;
   const until = filters.every((filter) => filter.until !== undefined)
@@ -324,7 +322,7 @@ async function* matchingRumors(
     ? Math.min(...filters.map((filter) => filter.since!))
     : undefined;
   const boundary = protocolBoundary(scope);
-  const tag = commonTagSeek(active);
+  const tag = active.length ? commonTagSeek(active) : undefined;
   const range: RumorRange = {
     partition: p,
     order: scope.order === "protocol" ? "protocol" : "nip01",
@@ -336,6 +334,18 @@ async function* matchingRumors(
     ...(boundary ? { beforeProtocol: boundary } : {}),
   };
   const joined = rumorScope(scope);
+  return joined ? { ...range, scope: joined } : range;
+}
+
+async function* matchingRumors(
+  tx: Transaction,
+  scope: EnvelopeScope,
+  filters: ReturnType<typeof filterList>,
+  after?: Key,
+): AsyncGenerator<RangeEntry<RumorRow>> {
+  if (!filters.some((f) => f.limit !== 0 && !f.search)) return;
+  const range = candidateRange(scope, filters);
+  const p = scope.partition;
   if (filters.length && filters.every((filter) => filter.ids)) {
     const ids = [...new Set(filters.flatMap((filter) => filter.ids!))];
     if (!ids.length || ids.length > MAX_EXACT_IDS) {
@@ -343,13 +353,13 @@ async function* matchingRumors(
     } else {
       const select = (row: RumorRow) => rumorInRange(row, range) ? rumorKeys(row, range.order)[0] : undefined;
       for await (const entry of exactRows(tx, "rumors", p, ids, select, after)) {
-        const { match, cost } = await inScope(tx, p, entry.row!.id, joined);
+        const { match, cost } = await inScope(tx, p, entry.row!.id, range.scope);
         yield match ? { ...entry, cost } : { key: entry.key, cost };
       }
       return;
     }
   }
-  yield* tx.rumorRange(joined ? { ...range, scope: joined } : range, after);
+  yield* tx.rumorRange(range, after);
 }
 
 /** Read deduplicated rumors in NIP-01 order, or the requested CORD millisecond order. */
@@ -392,44 +402,36 @@ export function rumors(
   });
 }
 
-/** Count the union of filtered rumors; selective native counts skip payloads, and fallback yields between batches. */
+/** Count in one read transaction. Overlapping filters count a rumor only once, even with independent limits. */
 export async function count(ctx: EngineContext, filters: EnvelopeFilters, scope: EnvelopeScope): Promise<number> {
   const list = filterList(filters);
-  protocolBoundary(scope);
   const filter = list.length === 1 ? list[0] : undefined;
-  if (filter && scope.beforeProtocol === undefined) {
-    const restrictions = Object.entries(filter).filter(([key, value]) => key !== "limit" && value !== undefined);
-    let range: RumorRange | undefined;
-    // Adapters that cannot join the scope in a native count decline it, and the count pages instead.
-    const joined = rumorScope(scope);
-    const base = { partition: scope.partition, order: "nip01" as const, ...(joined ? { scope: joined } : {}) };
-    if (!restrictions.length) range = base;
-    else if (restrictions.length === 1) {
-      const [key, values] = restrictions[0];
-      if (Array.isArray(values) && values.length === 1) {
-        if (key === "authors" && typeof values[0] === "string") range = { ...base, author: values[0] };
-        else if (key === "kinds" && typeof values[0] === "number") range = { ...base, kind: values[0] };
-        else if ((key.startsWith("#") || key.startsWith("&")) && key.length > 1 && typeof values[0] === "string") {
-          range = { ...base, tag: [key.slice(1), values[0]] };
-        }
-      }
-    }
-    if (range) {
-      const fast = await ctx.backend.run(false, async (tx) => {
-        if (!await checked(tx, scope)) return 0;
-        return await tx.countRumors(range);
-      });
+  const range = candidateRange(scope, list);
+  return await ctx.backend.run(false, async (tx) => {
+    if (!await checked(tx, scope)) return 0;
+    if (!list.some((f) => f.limit !== 0 && !f.search)) return 0;
+    if (filter && coversFilter(range, filter)) {
+      const fast = await tx.countRumors(range);
       if (fast !== undefined) return Math.min(fast, filter.limit ?? Infinity);
     }
-  }
-  let total = 0;
-  let after: string | undefined;
-  do {
-    const page = await rumors(ctx, list, scope, { limit: 128, cursor: after });
-    total += page.rows.length;
-    after = page.cursor;
-  } while (after);
-  return total;
+    const native = await tx.countFilteredRumors?.(range, list);
+    if (native !== undefined) return native;
+    const remaining = list.map((f) => f.limit ?? Infinity);
+    let total = 0;
+    for await (const { row } of matchingRumors(tx, scope, list)) {
+      if (!row) continue;
+      let included = false;
+      for (const [i, f] of list.entries()) {
+        if (remaining[i] && matchesRumor(f, row.value)) {
+          remaining[i]--;
+          included = true;
+        }
+      }
+      if (included) total++;
+      if (remaining.every((n) => !n)) break;
+    }
+    return total;
+  });
 }
 
 /** Page raw group winners; groups are sorted by key, winners by NIP-01 time and tie-break. */

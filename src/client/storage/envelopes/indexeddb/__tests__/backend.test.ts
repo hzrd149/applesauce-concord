@@ -69,6 +69,13 @@ it("IndexedDB uses one fixed schema with partition-local indexed cursors that ad
     });
     expect(cursors).toBe(1);
     expect(advances).toBe(1);
+    // The kind and time bounds are one compound index interval. Counting must not open a payload cursor.
+    await db.run(false, async (tx) => {
+      const range = { partition: "channel", order: "nip01" as const, kind: 9, since: 3, until: 8 };
+      expect(await tx.countFilteredRumors!(range, [{ kinds: [9], since: 3, until: 8 }])).toBe(6);
+    });
+    expect(cursors).toBe(1);
+    expect(advances).toBe(1);
     await db.run(false, async (tx) => {
       expect(await tx.count?.("rumors", "tags", ["channel", "channel", "example"])).toBe(16);
       expect(await tx.count?.("rumors", "", ["channel:neighbor"])).toBe(16);

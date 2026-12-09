@@ -1,4 +1,5 @@
 import type { Rumor } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
 import type { Observable } from "rxjs";
 import type { EnvelopeChange, PartitionState, StoredEnvelope, TakeBackRecord } from "./database.ts";
 
@@ -319,6 +320,8 @@ export interface Transaction {
   rumorRange(range: RumorRange, after?: Key): AsyncIterable<RangeEntry<RumorRow>>;
   /** Count rumors in a range without reading payloads, or `undefined` when the adapter cannot. */
   countRumors(range: RumorRange): Promise<number | undefined>;
+  /** Exact union including ordered limits; an indexed adapter may defer to the shared bounded ID lookup. */
+  countFilteredRumors?(range: RumorRange, filters: readonly Filter[]): Promise<number | undefined>;
 }
 
 /**

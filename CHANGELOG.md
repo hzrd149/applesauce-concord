@@ -16,6 +16,9 @@
 
 ### Changed
 
+- Envelope database `count()` uses a single snapshot and returns filtered totals without paging through results or
+  accumulating the matching rumors in memory.
+
 - Small exact-ID envelope and rumor queries use bounded primary-key lookups instead of scanning unrelated stored rows.
 
 - Channel windows preserve cached reads across unrelated-channel commits and recycle unused dependency-query slots.

@@ -397,6 +397,7 @@ export interface ConcordEnvelopeDatabase {
     group: EnvelopeGroup,
     page: Page,
   ): Promise<PageResult<LatestRumor>>;
+  /** Count distinct retained rumors in one local snapshot without collecting all matching IDs or payloads in memory. */
   count(filters: EnvelopeFilters, scope: EnvelopeScope): Promise<number>;
   held(scope: EnvelopeScope, page: Page, byAuthor?: boolean): Promise<PageResult<HeldTotals>>;
   mark(

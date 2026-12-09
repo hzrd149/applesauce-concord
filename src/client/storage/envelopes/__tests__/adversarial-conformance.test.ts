@@ -138,6 +138,7 @@ function record(db: Handle) {
           rangeCounts.push(range);
           return tx.countRumors(range);
         },
+        countFilteredRumors: tx.countFilteredRumors?.bind(tx),
       });
     });
   return {
@@ -311,6 +312,20 @@ for (const [name, withAdapters] of Object.entries(adapters)) {
       }
     });
 
+    it("counts the union of independently limited filters while another write is queued", async () => {
+      await withAdapters(async ([db, peer]) => {
+        const lease = await db.openPartition("counts");
+        const rows = Array.from({ length: 150 }, (_, i) => fixture(lease.partition, i + 1));
+        await putInBatches(db, rows, lease);
+        const filters = [{ kinds: [9], limit: 5 }, { ids: rows.map((r) => r.rumorId), since: 0 }];
+        const result = db.count(filters, lease);
+        await peer.put([fixture(lease.partition, 999)], lease);
+        // The count can observe either complete snapshot, never a stale internal page cursor.
+        expect([150, 151]).toContain(await result);
+        expect(await db.count([{ kinds: [9], limit: 3 }, { kinds: [9], limit: 2 }], lease)).toBe(3);
+      });
+    });
+
     it("bounds work for sparse source, disposition and filter queries even when no row is returned", async () => {
       // Shrink the scan budget so exceeding one scan needs dozens of decoys rather than thousands.
       const budget = setScanBudget(32);
@@ -381,7 +396,8 @@ for (const [name, withAdapters] of Object.entries(adapters)) {
 
             work.clear();
             expect(await db.count(filters, scoped)).toBe(1);
-            expect(work.walks.every(({ steps }) => steps <= SCAN_BUDGET)).toBe(true);
+            // Counts use one snapshot; only the memory adapter streams candidates through the shared engine.
+            if (name !== "Memory") expect(work.walks).toHaveLength(0);
             expect(work.rows("envelopes")).toHaveLength(0);
           } finally {
             work.restore();

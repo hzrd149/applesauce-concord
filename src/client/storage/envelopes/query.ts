@@ -1,6 +1,6 @@
 import type { Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import type { Key } from "./backend.ts";
+import type { Key, RumorRange } from "./backend.ts";
 import {
   type EnvelopeFilters,
   EnvelopePageBudgetError,
@@ -172,6 +172,19 @@ export function filterList(filters: EnvelopeFilters): readonly Filter[] {
     ) throw new RangeError("Invalid envelope filter time bound");
   }
   return result;
+}
+
+/** Whether the indexed predicates alone prove a filter; limits apply to the count separately. */
+export function coversFilter(range: Partial<RumorRange>, filter: Filter): boolean {
+  return Object.entries(filter).every(([key, values]) => {
+    if (values === undefined || key === "limit") return true;
+    if (key === "since" || key === "until") return values === range[key];
+    if (!Array.isArray(values) || values.length !== 1) return false;
+    if (key === "authors") return values[0] === range.author;
+    if (key === "kinds") return values[0] === range.kind;
+    return (key.startsWith("#") || key.startsWith("&")) && range.tag?.[0] === key.slice(1) &&
+      range.tag[1] === values[0];
+  });
 }
 
 /** Match exact IDs, authors, inclusive seconds and arbitrary tag names, including Applesauce `&` conjunctions. */

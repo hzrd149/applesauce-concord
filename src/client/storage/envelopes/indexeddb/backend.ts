@@ -5,6 +5,7 @@ import { ChangeFanout, type ChangeFanoutMember } from "../change-fanout.ts";
 import type { EnvelopeChange } from "../database.ts";
 import { deriveRow, relationOf, storedRow } from "../derive.ts";
 import { withRanges } from "../indexed.ts";
+import { countFiltered } from "./count.ts";
 
 /**
  * 1: original layout. 2: no `scopes` index; rumor records carry `ms`. 3: cursor keys are logical order tuples, so
@@ -21,7 +22,7 @@ function adapter(tx: IDBTransaction): Transaction {
     const store = tx.objectStore(table);
     return index ? store.index(index) : store;
   }
-  return withRanges({
+  const adapter = withRanges({
     get: async <K extends Table>(table: K, key: Key): Promise<Rows[K] | undefined> => {
       const row = await result<Rows[K] | undefined>(tx.objectStore(table).get(key));
       return row && storedRow(table, row);
@@ -49,6 +50,11 @@ function adapter(tx: IDBTransaction): Transaction {
       }
     },
   });
+  adapter.countFilteredRumors = async (range, filters) =>
+    filters.every((f) => f.ids) && filters.reduce((n, f) => n + f.ids!.length, 0) <= 32
+      ? undefined
+      : await countFiltered(tx.objectStore("rumors"), adapter, range, filters);
+  return adapter;
 }
 
 /** Re-derive every stored row in place, inside the version-change transaction, with callbacks only. */

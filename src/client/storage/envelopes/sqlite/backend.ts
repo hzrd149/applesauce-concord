@@ -599,6 +599,7 @@ export class SqliteEnvelopeBackend implements Backend {
       envelopeRange: (range, after) => tables.envelopeRange(range, after),
       rumorRange: (range, after) => tables.rumorRange(range, after),
       countRumors: (range) => tables.countRumors(range),
+      countFilteredRumors: (range, filters) => tables.countFilteredRumors(range, filters),
     };
     return {
       tx,
