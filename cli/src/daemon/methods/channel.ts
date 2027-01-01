@@ -1,8 +1,8 @@
 import type { ChannelView, ConcordChannel, ConcordChannelMessage, ConcordCommunity } from "@applesauce/concord/client";
 import type { Rumor } from "@applesauce/concord";
 import type { CategoryDocument, VerifiedPin } from "@applesauce/concord/helpers";
-import type { ChannelDto, ChannelSyncDto, ChannelSyncPolicyDto } from "../../rpc/types.ts";
-import { filter, firstValueFrom, map, timeout } from "rxjs";
+import type { ChannelDto, ChannelSyncDto, ChannelSyncPolicyDto, ReadGapReason } from "../../rpc/types.ts";
+import { defer, filter, firstValueFrom, map, of, timeout } from "rxjs";
 import { CliError } from "../../rpc/errors.ts";
 import { channelDto, contentMentions, messageDto } from "../dto.ts";
 import type { Handlers } from "../main.ts";
@@ -42,11 +42,8 @@ export interface ReadOptions {
   wait?: number;
   /** Only messages created at or after this unix time (seconds); the read stops there. */
   since?: number;
-  /**
-   * Told when the read stopped early, so its rows may be missing older messages: a window stayed unsettled
-   * (`loading`, typically the first sync) or `limit` was reached before `since`.
-   */
-  warn?: (message: string, reason: "loading" | "limit") => void;
+  /** Called once if a page fails, closes early, times out or the limit is reached before `since`. */
+  warn?: (message: string, reason: ReadGapReason) => void;
 }
 
 /** Up to `limit` newest-first visible messages held locally, paging through settled bounded windows. */
@@ -56,21 +53,36 @@ export async function readMessages(
 ): Promise<ConcordChannelMessage[]> {
   const rows: ConcordChannelMessage[] = [];
   let before: { ms: number; id: string } | undefined;
+  let pageNumber = 0;
   while (rows.length < limit) {
+    pageNumber++;
+    // Tag only our own deadline as loading. The source can throw (even synchronously) or end before settling.
     const page = await firstValueFrom(
-      channel.messageWindow$({ limit: Math.min(MAX_WINDOW, limit - rows.length), before, since }).pipe(
-        filter((w) => !w.provisional),
-        timeout({ first: wait }),
+      defer(() => channel.messageWindow$({ limit: Math.min(MAX_WINDOW, limit - rows.length), before, since })).pipe(
+        filter((w) => !w.provisional || !!w.readFailure),
+        timeout({ first: wait, with: () => of("loading" as const) }),
       ),
-    ).catch(() => undefined);
-    if (!page) {
-      // Typically the first sync, when the store is busy: say so rather than return a silently short list.
+      { defaultValue: "closed" as const },
+    ).catch(() => "failed" as const);
+    if (typeof page === "string" || page.readFailure) {
+      const reason = typeof page === "string" ? page : "failed";
+      const failure = typeof page === "string" ? undefined : page.readFailure;
+      const details = failure ? ` (${failure.stage}, ${failure.attempts} attempts)` : "";
+      const problem = {
+        loading: "is still loading",
+        closed: `closed before message page ${pageNumber} was ready`,
+        failed: `local message read failed on page ${pageNumber}${details}`,
+      }[reason];
+      const hint = failure
+        ? "retry and, if it persists, run `concord daemon restart --debug window`"
+        : "check `concord status`, then retry";
       warn?.(
-        `channel ${channel.id.slice(0, 8)} is still loading; ${rows.length ? "older " : ""}messages may be missing ` +
-          "(check `concord status`, then retry)",
-        "loading",
+        `channel ${channel.id.slice(0, 8)} ${problem}. ${
+          rows.length ? "Older messages" : "Messages"
+        } may be missing (${hint})`,
+        reason,
       );
-      break;
+      return rows;
     }
     rows.push(...page.rows);
     if (page.complete || !page.next || page.rows.length === 0) return rows;

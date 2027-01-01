@@ -8,7 +8,7 @@ import { PERM, type Role } from "@applesauce/concord";
 import { type AttentionMessage, attentionReasons } from "@applesauce/concord/helpers";
 import { debounceTime, distinctUntilChanged, filter, firstValueFrom, map, Subscription, take, timeout } from "rxjs";
 import { CliError } from "../../rpc/errors.ts";
-import type { WatchEvent, WatchParams, WatchPlace, WatchReason } from "../../rpc/types.ts";
+import type { ReadGapReason, WatchEvent, WatchParams, WatchPlace, WatchReason } from "../../rpc/types.ts";
 import type { MemberDirectory, NameLookup } from "../directory.ts";
 import { channelDto, messageDto } from "../dto.ts";
 import { log } from "../main.ts";
@@ -297,7 +297,7 @@ class Watcher {
         if (root) threads.add(root);
       }
       const history = this.params.history ?? 0;
-      let gap: "loading" | "limit" | undefined;
+      let gap: ReadGapReason | undefined;
       const backlog = await readMessages(channel, {
         limit: CATCH_UP,
         since: this.#since,

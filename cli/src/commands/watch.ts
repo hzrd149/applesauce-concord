@@ -158,10 +158,16 @@ export async function runWatch(options: unknown, params: WatchParams, run: Watch
       // A warning about the catch-up, not activity: it neither counts as delivered nor ends --once.
       if (globals(options).json) outputLine(options, event, () => {});
       else {
+        const reason = {
+          loading: "still loading",
+          limit: "too many messages since the cursor",
+          failed: "local message read failed",
+          closed: "channel closed before messages were ready",
+        }[event.reason];
         note(
           `catch-up of ${event.communityName ?? short(event.community, 8)} #${
             event.channelName ?? short(event.channel, 8)
-          } stopped early (${event.reason === "limit" ? "too many messages since the cursor" : "still loading"}); ` +
+          } stopped early (${reason}); ` +
             `messages before ${event.oldest ? clock(event.oldest) : "now"} may be missing`,
         );
       }

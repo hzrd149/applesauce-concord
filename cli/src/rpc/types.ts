@@ -362,6 +362,9 @@ export interface WatchReactionEvent extends WatchPlace {
   excerpt: string;
 }
 
+/** Why a bounded channel read stopped before reaching the cursor. */
+export type ReadGapReason = "loading" | "limit" | "failed" | "closed";
+
 /** One event on a `watch` stream. `ready` marks the end of the catch-up backlog. */
 export type WatchEvent =
   | WatchMessageEvent
@@ -374,10 +377,10 @@ export type WatchEvent =
   | { type: "seen"; id: string; createdAt: number }
   /**
    * Catch-up for one channel stopped before reaching `since`, so messages older than `oldest` (unix seconds; absent
-   * when nothing was read) may never be delivered: the daemon was still loading the channel, or more than the catch-up
-   * limit arrived since the cursor. Live delivery continues normally.
+   * when nothing was read) may never be delivered. The read timed out, hit the limit, failed or ended early.
+   * Live delivery continues normally.
    */
-  | (WatchPlace & { type: "gap"; reason: "loading" | "limit"; since: number; oldest?: number })
+  | (WatchPlace & { type: "gap"; reason: ReadGapReason; since: number; oldest?: number })
   | { type: "client"; status: ClientStatusDto }
   | { type: "community"; id: string; status: CommunityStatusDto }
   | { type: "channels"; id: string; channels: ChannelDto[] }

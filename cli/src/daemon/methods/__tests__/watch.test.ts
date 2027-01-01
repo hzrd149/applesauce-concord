@@ -191,6 +191,16 @@ Deno.test("watch --for-me judges role mentions with the library's CORD-04 §8 ru
   expect(events.map((e) => [e.message.id, e.reasons])).toEqual([["open", ["role"]]]);
 });
 
+Deno.test("watch reports a failed catch-up and continues live delivery", async () => {
+  const events = await watch([], { since: 100 }, (live) => live.next([msg("new", 120)]), (community) => {
+    community.channels$.value[0].messageWindow$ = () => {
+      throw Error("read failed");
+    };
+  });
+  expect(events.all.find((e) => e.type === "gap")).toMatchObject({ reason: "failed", since: 100 });
+  expect(events.map((event) => event.message.id)).toEqual(["new"]);
+});
+
 Deno.test("watch reports a gap when catch-up hits its limit before the cursor", async () => {
   setCatchUpLimit(2);
   try {
