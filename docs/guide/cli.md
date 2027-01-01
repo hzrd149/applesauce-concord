@@ -241,6 +241,10 @@ concord message pin Team general 049d8fdf      # needs PIN_MESSAGES
 concord message unpin Team general 049d8fdf
 ```
 
+If `message list` or `thread list` warns that a read failed or closed early, results include only pages already read.
+“Still loading” means the page timed out. For repeated local failures, run `concord daemon restart --debug window`,
+repeat the command and check `concord daemon logs` for the failing stage and timing.
+
 `channel sync` changes how this daemon fetches one channel: `--priority foreground|background` and
 `--current|--live|--history on|off`, or `--reset` for the defaults. Overrides last until the daemon restarts, and
 "settled" activity is local, not proof that every relay was read.
@@ -500,8 +504,7 @@ stable across restarts and safe for deduplication. Keep your own cursor:
   resume as after a restart, re-checking `signer.status` first.
 - With `forMe`, a `{"type":"seen","id","createdAt"}` event marks a message judged and left out. Count it as handled: it
   needs no action, and recording it stops a later change (you join its thread) from delivering an old message.
-- Catch-up reads at most 2,000 messages per channel from what the daemon holds locally. When it stops before `since`,
-  because the channel was still loading or more than that arrived, a
-  `{"type":"gap", "channel", "reason", "since",
-  "oldest"}` event says so; messages older than `oldest` may be missing.
-  Read them with `message.list` if they matter.
+- Catch-up reads at most 2,000 messages per channel from what the daemon holds locally. A `gap` event identifies the
+  channel and `since` cursor if catch-up stops early. Its `reason` is `limit`, `loading` (timeout), `failed` (read
+  error) or `closed` (stream ended early). Use `message.list` to check for missing messages older than `oldest`, or from
+  `since` if no page arrived.

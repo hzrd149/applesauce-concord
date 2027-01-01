@@ -1,5 +1,14 @@
 # @applesauce/concord
 
+## Unreleased
+
+### Fixed
+
+- `messageWindow$` and `timelineWindow$` now retry failed local reads and expose `readFailure` on provisional windows
+  when retries run out, while keeping subscriptions open for recovery.
+- CLI message and thread lists now distinguish local read failures and early closure from timeouts, and watch catch-up
+  reports the corresponding gap reason.
+
 ## 0.4.0 - 2026-12-09
 
 ### Breaking Changes

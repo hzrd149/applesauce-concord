@@ -223,9 +223,9 @@ resident candidates and affected edit, reaction and deletion evidence; older row
 refilling. Writes to other channels preserve cached windows, and long-lived windows reuse dependency-cache space as
 messages move out of view. A full displayed page does not imply complete history.
 
-Local reads retry automatically during concurrent storage changes. When a window is `provisional`, clear its previous
-rows: the current access or display policy may have withdrawn them. A new subscriber waits for reconciliation rather
-than receiving an outdated settled snapshot.
+When a window is `provisional`, clear its previous rows because access or display policy may have changed. Local reads
+retry automatically. If the window carries `readFailure`, show a read error and keep the subscription open. A later
+change can refresh the window, or the user can retry by reopening the view.
 
 ### Edits
 
