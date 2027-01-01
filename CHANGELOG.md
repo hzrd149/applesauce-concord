@@ -1,6 +1,6 @@
 # @applesauce/concord
 
-## Unreleased
+## 0.4.1 - 2027-01-01
 
 ### Fixed
 
