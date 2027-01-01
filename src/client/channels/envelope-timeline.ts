@@ -31,6 +31,7 @@ import type { ChannelVisibilityQuery, ChannelVisibilityWindow, ChannelVisibleRow
 import type { ConcordChannelMessage } from "./messages.ts";
 import { type ModerationAuthority, moderatorDeleted } from "./timeline.ts";
 import { additiveContent, channelContinuity, readinessOnly } from "./channel-invalidation.ts";
+import { logWindowFailure } from "./window-diagnostics.ts";
 import { TimelineResidentQueries } from "./timeline-resident-queries.ts";
 
 const DEFAULT_ROWS = 50;
@@ -44,6 +45,7 @@ const MAX_EFFECT_ROWS = 192;
 const MAX_TARGETS = 64;
 const TARGET_WORKERS = 4;
 const MAX_STALE_RETRIES = 3;
+const WINDOW_RETRY_DELAYS = [250, 500];
 const MAX_DELAY = 2_147_483_647;
 const MESSAGE_KINDS = [9, 11, 1111];
 
@@ -81,6 +83,13 @@ export interface ChannelWindow<T> {
   readonly rows: T[];
   /** A bounded read has not settled for the current scope and policy yet. */
   readonly provisional?: boolean;
+  /** A provisional window whose local read exhausted its retries. Later changes can still yield a settled window. */
+  readonly readFailure?: {
+    /** Where the last attempt failed, without storage errors or message data. */
+    readonly stage: "candidates" | "effects" | "projection";
+    /** Number of failed attempts, including the initial read. */
+    readonly attempts: number;
+  };
   readonly complete: boolean;
   readonly next?: NonNullable<ChannelWindowOptions["before"]>;
 }
@@ -94,6 +103,7 @@ export interface ChannelEffects {
 
 type Snapshot = readonly [readonly ChannelTimelineSource[] | null, ChannelDisplayPolicy];
 type ReadContext = {
+  stage: NonNullable<ChannelWindow<unknown>["readFailure"]>["stage"];
   readonly sources: readonly ChannelTimelineSource[];
   readonly policy: ChannelDisplayPolicy;
   readonly messages: Map<string, { row: WindowRow; value: ConcordChannelMessage }>;
@@ -240,7 +250,7 @@ export class EnvelopeChannelTimeline {
             const result = await this.window(ctx, filters, options, "deletions");
             return { ...result, rows: result.rows.map(({ rumor }) => rumor) };
           },
-          true,
+          "window",
           invalidate,
         ),
     );
@@ -263,7 +273,7 @@ export class EnvelopeChannelTimeline {
               rows: window.rows.map((row) => this.projectMessage(ctx, row)),
             };
           },
-          true,
+          "window",
           invalidate,
         ),
     );
@@ -329,7 +339,7 @@ export class EnvelopeChannelTimeline {
     const page = await firstValueFrom(this.observe(undefined, (ctx) =>
       this.window(ctx, [{ ids: [id] }], {
         limit: 1,
-      }, "deletions"), false));
+      }, "deletions"), "once"));
     return page?.rows[0]?.rumor;
   }
 
@@ -339,7 +349,7 @@ export class EnvelopeChannelTimeline {
     const page = await firstValueFrom(this.observe(
       undefined,
       (ctx) => this.window(ctx, [{ ids: [id], kinds: [9, 1111] }], { limit: 1 }, "deletions", true),
-      false,
+      "once",
     ));
     const proof = page?.rows[0]?.proof;
     const verified = proof && verifyPinEntry(proof, this.channelId);
@@ -355,7 +365,7 @@ export class EnvelopeChannelTimeline {
     return firstValueFrom(this.observe([], async ({ sources }) => {
       if (sources.some((source) => !source.retained)) throw new Error("Channel proof lookup is unavailable");
       return unique((await Promise.all(sources.map((source) => source.retained!(targets, origin)))).flat());
-    }, false));
+    }, "once"));
   }
 
   /** Finite targeted lookups for pins and other bounded consumers, with no provisional empty emission. */
@@ -364,7 +374,7 @@ export class EnvelopeChannelTimeline {
     return firstValueFrom(this.observe(
       { rumors: [], complete: false },
       (ctx) => this.readEffects(ctx, targets, extra, "pins"),
-      false,
+      "once",
     ));
   }
 
@@ -377,7 +387,7 @@ export class EnvelopeChannelTimeline {
         this.observe(
           { rumors: [], complete: false },
           (ctx) => this.readEffects(ctx, targets, extra, "pins"),
-          true,
+          "live",
           invalidate,
         ),
     );
@@ -424,7 +434,7 @@ export class EnvelopeChannelTimeline {
   private observe<T>(
     provisional: T,
     read: (ctx: ReadContext) => Promise<T>,
-    initial = true,
+    mode: "live" | "window" | "once" = "live",
     invalidate?: () => void,
   ): Observable<T> {
     // Scope/policy replacement synchronously clears old data. Ordinary evidence invalidation coalesces while the
@@ -446,12 +456,14 @@ export class EnvelopeChannelTimeline {
       let changes: Subscription | undefined;
       let alarm: (() => void) | undefined;
       let retryAlarm: (() => void) | undefined;
+      let failedAttempts = 0;
       let staleRetries = 0;
       let retryDelay = 250;
       const schedule = (retry = false) => {
         retryAlarm?.();
         retryAlarm = undefined;
         if (!retry) {
+          failedAttempts = 0;
           staleRetries = 0;
           retryDelay = 250;
         }
@@ -469,13 +481,24 @@ export class EnvelopeChannelTimeline {
             const withdrawn = withdrawal;
             const [sources, policy] = active;
             if (!sources) continue;
-            const current = () => !observer.closed && snapshot === active && withdrawal === withdrawn;
+            let failed = false;
+            const current = () => !failed && !observer.closed && snapshot === active && withdrawal === withdrawn;
+            const started = performance.now();
+            const ctx: ReadContext = {
+              stage: "projection",
+              sources: readable,
+              policy,
+              messages,
+              rows: projected,
+              current,
+            };
             try {
-              const value = await read({ sources: readable, policy, messages, rows: projected, current });
+              const value = await read(ctx);
               // Additive mid-run evidence left `dirty` set, so the loop rereads right after publishing.
               if (!current() || withdrawn !== withdrawal) continue;
               observer.next(value);
               if (dirty) invalidate?.();
+              failedAttempts = 0;
               staleRetries = 0;
               retryDelay = 250;
               if (observer.closed) return;
@@ -487,12 +510,13 @@ export class EnvelopeChannelTimeline {
                   for (const cache of resident) cache.clear();
                   messages.clear();
                   projected.clear();
-                  if (initial) observer.next(provisional);
+                  if (mode !== "once") observer.next(provisional);
                   schedule();
                 }, Math.min(MAX_DELAY, times.reduce((a, b) => Math.min(a, b), Infinity) - now));
               }
             } catch (error) {
               if (!current()) continue;
+              failed = true; // Stop sibling queries still in flight after a Promise.all rejection.
               // Partition revisions also change for other channels and observation-only writes, neither of
               // which must notify this channel. Restart from fresh cursors without waiting for such a notice.
               // Bound retries so a continuously changing partition cannot create an unbounded read loop.
@@ -501,16 +525,31 @@ export class EnvelopeChannelTimeline {
                 continue;
               }
               if (revision !== change || error instanceof StaleEnvelopeCursorError && dirty) continue;
-              if (initial && error instanceof StaleEnvelopeCursorError) {
+              if (mode !== "once" && error instanceof StaleEnvelopeCursorError) {
                 // Shared-partition contention need not produce another channel invalidation. Keep one
                 // delayed retry alive, capped at one second, until a read settles or observation ends.
                 retryAlarm = scheduleEnvelopeTimer(() => schedule(true), retryDelay);
                 retryDelay = Math.min(retryDelay * 2, 1000);
                 continue;
               }
-              if (!initial) {
+              if (mode === "once") {
                 observer.error(error);
                 return;
+              }
+              if (mode === "window") {
+                // Restart from clean query prefixes and projections after a partial read.
+                for (const cache of resident) cache.clear();
+                messages.clear();
+                projected.clear();
+                failedAttempts++;
+                const elapsedMs = Math.round(performance.now() - started);
+                logWindowFailure(this.channelId, error, ctx.stage, failedAttempts, elapsedMs, staleRetries, change);
+                const delay = WINDOW_RETRY_DELAYS[failedAttempts - 1];
+                if (delay === undefined) {
+                  observer.next({ ...provisional, readFailure: { stage: ctx.stage, attempts: failedAttempts } });
+                  continue;
+                }
+                retryAlarm = scheduleEnvelopeTimer(() => schedule(true), delay);
               }
               observer.next(provisional);
             }
@@ -533,7 +572,7 @@ export class EnvelopeChannelTimeline {
             retained: source.retained?.bind(source),
             pinProof: source.pinProof?.bind(source),
           }));
-          if (initial) observer.next(provisional);
+          if (mode !== "once") observer.next(provisional);
           alarm?.();
           changes?.unsubscribe();
           changes = merge(
@@ -622,6 +661,7 @@ export class EnvelopeChannelTimeline {
         break;
       }
       reads += missing.length;
+      ctx.stage = "candidates";
       const pages = await Promise.all(
         missing.map(({ source, cursor }) =>
           source.read(
@@ -630,6 +670,7 @@ export class EnvelopeChannelTimeline {
           )
         ),
       );
+      ctx.stage = "projection";
       for (const [index, lane] of missing.entries()) {
         const page = pages[index];
         if (page?.scannedThrough) lane.scannedThrough = page.scannedThrough;
@@ -692,12 +733,14 @@ export class EnvelopeChannelTimeline {
         continue;
       }
       const targets = candidates.map(({ rumor }) => rumor.id);
+      ctx.stage = "effects";
       const effects = await this.readEffects(
         ctx,
         targets,
         [],
         mode,
       );
+      ctx.stage = "projection";
       if (!effects.complete) {
         complete = false;
         break; // Do not resurrect a target when its deletion evidence could not be exhausted.
