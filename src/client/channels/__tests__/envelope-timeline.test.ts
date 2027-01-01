@@ -524,6 +524,125 @@ it("reconciles an in-flight window through continuity before using a stale stora
   }
 });
 
+for (const stage of ["candidates", "effects"] as const) {
+  it(`reports bounded ${stage} failures without affecting another channel and recovers on invalidation`, async () => {
+    using time = new FakeTime(now);
+    const f = await fixture();
+    try {
+      const row = envelope(f.publicLease, 0);
+      const neighbor = envelope(f.publicLease, 1, 9, [], other);
+      await f.store(f.publicLease, [row, neighbor]);
+      const original = f.sources.value[0];
+      const changes = new Subject<void>();
+      let failing = true;
+      let failures = 0;
+      f.sources.next([{
+        changes$: changes,
+        read: (query, current) => {
+          const filters = Array.isArray(query.filters) ? query.filters : [query.filters];
+          const targeted = filters.some((filter) => filter?.["#e"]);
+          if (failing && targeted === (stage === "effects")) {
+            failures++;
+            return Promise.reject(new Error("private query data"));
+          }
+          return original.read(query, current);
+        },
+      }]);
+      const healthy = new EnvelopeChannelTimeline(
+        other,
+        of([{
+          changes$: f.access.invalidations(other, f.publicLease),
+          read: (query, current) => f.access.readWindow(other, f.publicLease, query, current),
+        }]),
+        f.display,
+        f.closed,
+      );
+      const pages: ChannelWindow<ConcordChannelMessage>[] = [];
+      const nearby: ChannelWindow<ConcordChannelMessage>[] = [];
+      const sub = f.projection.messages$().subscribe((page) => pages.push(page));
+      healthy.messages$().subscribe((page) => nearby.push(page));
+      await settle();
+      expect(failures).toBe(1);
+      expect(nearby.at(-1)?.rows.map((m) => m.rumor.id)).toEqual([neighbor.rumorId]);
+      await time.tickAsync(250);
+      await settle();
+      expect(failures).toBe(2);
+      expect(pages.every((page) => page.provisional && !page.readFailure)).toBe(true);
+      await time.tickAsync(500);
+      await settle();
+      expect(pages.at(-1)).toEqual({
+        provisional: true,
+        complete: false,
+        rows: [],
+        readFailure: { stage, attempts: 3 },
+      });
+      await time.tickAsync(10_000);
+      expect(failures).toBe(3);
+      expect(sub.closed).toBe(false);
+      failing = false;
+      changes.next();
+      await settle();
+      expect(pages.at(-1)?.readFailure).toBeUndefined();
+      expect(pages.at(-1)?.provisional).toBeFalsy();
+      expect(pages.at(-1)?.rows.map((m) => m.rumor.id)).toEqual([row.rumorId]);
+      expect(nearby.every((page) => !page.readFailure)).toBe(true);
+    } finally {
+      await f.dispose();
+    }
+  });
+}
+
+it("retries transient message reads without invalidation and cancels pending retries on unsubscribe", async () => {
+  using time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const changes = new Subject<void>();
+    let reads = 0;
+    f.sources.next([{
+      changes$: changes,
+      read: () =>
+        ++reads === 2
+          ? Promise.resolve({ rows: [], complete: true, takeBackPending: false })
+          : Promise.reject(new Error("read failed")),
+    }]);
+    const pages: ChannelWindow<ConcordChannelMessage>[] = [];
+    const sub = f.projection.messages$().subscribe((page) => pages.push(page));
+    await settle();
+    expect(reads).toBe(1);
+    await time.tickAsync(250);
+    await settle();
+    expect(reads).toBe(2);
+    expect(pages.at(-1)).toEqual({ rows: [], complete: true });
+    expect(pages.every((page) => !page.readFailure)).toBe(true);
+    changes.next();
+    await settle();
+    expect(reads).toBe(3);
+    sub.unsubscribe();
+    await time.tickAsync(2000);
+    expect(reads).toBe(3);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("distinguishes a timeline projection failure from a storage failure", async () => {
+  using time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const pages: ChannelWindow<Rumor>[] = [];
+    f.projection.timelineWindow$([{}], { limit: 0 }).subscribe((page) => pages.push(page));
+    await settle();
+    for (const delay of [250, 500]) {
+      await time.tickAsync(delay);
+      await settle();
+    }
+    expect(pages.at(-1)?.readFailure).toEqual({ stage: "projection", attempts: 3 });
+    expect(f.db.rumorReads).toHaveLength(0);
+  } finally {
+    await f.dispose();
+  }
+});
+
 it("bounds stale-window retries and cancels them on unsubscribe", async () => {
   using time = new FakeTime(now);
   const f = await fixture();
